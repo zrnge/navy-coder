@@ -398,6 +398,10 @@ async function reviewRegressionSuite() {
     // ── list_files honours the `folder` argument the repo map advertises ───
     {
       fs.writeFileSync(path.join(tmp2, 'sibling-only.txt'), 'x');
+      // Put back afterwards: the folders open decide where file tools are
+      // contained, so leaving these two behind confines every later suite's
+      // provider to folders it never opened.
+      const before = [ctrl.workspaceFolders, vscode.workspace.workspaceFolders];
       ctrl.workspaceFolders = [{ uri: { fsPath: tmp } }, { uri: { fsPath: tmp2 } }];
       vscode.workspace.workspaceFolders = ctrl.workspaceFolders;
       const listed = await provider.toolListFiles('.', 1, tmp2);
@@ -406,6 +410,7 @@ async function reviewRegressionSuite() {
       const badFolder = await provider.toolListFiles('.', 1, 'no-such-folder');
       check('list_files(folder) reports an unmatched folder instead of silently using the wrong one',
         /does not match any open workspace folder/.test(badFolder));
+      [ctrl.workspaceFolders, vscode.workspace.workspaceFolders] = before;
     }
 
     // ── Shell argument escaping actually round-trips ───────────────────────

@@ -16,4 +16,11 @@ const { AsyncLocalStorage } = require('async_hooks');
 
 const sessionContext = new AsyncLocalStorage();
 
-module.exports = { sessionContext };
+// The Stop signal of whatever is running a tool, when it is not the chat's own
+// turn. A command reads this before falling back to the turn's controller.
+// A /bg task runs its tools inside callSignal.run(itsOwnSignal): without it a
+// background task's command answered to the CHAT's Stop - pressing Stop in the
+// chat killed it, while the task's own Abort could not reach it at all.
+const callSignal = new AsyncLocalStorage();
+
+module.exports = { sessionContext, callSignal };

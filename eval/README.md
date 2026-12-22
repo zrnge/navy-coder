@@ -22,8 +22,15 @@ npm run eval -- --keep                                # keep temp repos to inspe
 npm run eval -- --config reducedToolset=off           # pin any navy.* setting (repeatable)
 npm run eval -- --label full-tools                    # tag the saved results file
 npm run eval -- --suite hard                         # the hard tier (eval/tasks-hard.js); --suite all runs both
+npm run eval -- --max-steps 30                        # model calls a turn may make (default 30)
 npm run eval -- --help
 ```
+
+Navy itself puts no cap on a turn's steps, so the harness does: after
+`--max-steps` model calls it stops the turn and scores whatever the repo holds.
+A model that loops is then a `FAIL` (its reason says it hit the limit) rather
+than running into the timeout as an `ERROR`, which is not counted and would
+quietly raise the pass rate.
 
 `--config`/`--label` exist for A/B runs: pin the setting under test in each arm
 and label the arms so the saved files say what they measured. Every run also

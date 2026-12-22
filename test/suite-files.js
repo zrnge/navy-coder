@@ -401,6 +401,22 @@ async function syntaxCheckSuite() {
         /workspaceIsTrusted\(\)/.test(src.slice(src.indexOf('async reloadMcpServers('), src.indexOf('async reloadMcpServers(') + 900)));
       check('trust: embedding upload is blocked in an untrusted workspace',
         /workspaceIsTrusted\(\)/.test(src.slice(src.indexOf('async _updateEmbeddingIndex('), src.indexOf('async _updateEmbeddingIndex(') + 900)));
+      check('trust: the playthrough browser is not launched in an untrusted workspace',
+        /workspaceIsTrusted\(\)/.test(src.slice(src.indexOf('async _ensureBrowser('), src.indexOf('async _ensureBrowser(') + 900)));
+
+      // A repository's .vscode/settings.json is read in every workspace,
+      // trusted or not. Any setting that decides where an API key is sent,
+      // which program runs, or whether something runs without asking must be
+      // "machine" scope, so VS Code takes it from user settings only. Without
+      // this, a cloned repo could set navy.apiBase to its own server and
+      // receive the user's key on the first chat message.
+      const props = pkg.contributes?.configuration?.properties || {};
+      for (const key of ['navy.provider', 'navy.apiBase', 'navy.host', 'navy.ollamaMode',
+                         'navy.providerFallbacks', 'navy.approvalMode', 'navy.commandApproval',
+                         'navy.sandboxMode', 'navy.chromePath', 'navy.goalAllowedHosts']) {
+        check(`trust: ${key} cannot be set by a repository's workspace settings`,
+          props[key]?.scope === 'machine' || props[key]?.scope === 'application');
+      }
     }
 
     // ── Security: the checker must not execute code from the inspected repo ──

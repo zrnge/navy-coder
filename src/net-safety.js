@@ -192,6 +192,31 @@ class NetSafetyMethods {
     });
   }
 
+  // A fetch SENDS as well as reads: everything in the URL (path, query,
+  // even the host name, through DNS) reaches whoever runs that server. Text
+  // Navy read out of a repository or a web page can tell the model to put a
+  // secret it just read into one, so with commands on ask-always each new host
+  // asks once per chat, the same gate as launching the browser (which exists
+  // for exactly this reason). With commands auto-approved it goes ahead, as
+  // curl would, except during a /goal, where the goal's host check applies.
+  async _fetchHostGate(url, host) {
+    if (this._commandsAutoApproved()) {
+      return typeof this._goalScopeGate === 'function' ? await this._goalScopeGate(`Fetch: ${url}`, url) : true;
+    }
+    const allowed = this._session.fetchHosts || (this._session.fetchHosts = new Set());
+    if (allowed.has(host)) return true;
+    if (!this.view?.webview) return false;   // nobody to ask, so it does not go ahead
+    const id = this.generateId();
+    this.view.webview.postMessage({
+      type: 'pendingCommand', id, kind: 'fetch-url', title: 'Read a web page',
+      command: `Fetch ${String(url).slice(0, 300)}`,
+      reason: `Navy wants to read a page on ${host}. The full address is sent to that server, so check it carries nothing private. Approving allows ${host} for the rest of this chat.`,
+    });
+    const approved = await new Promise((resolve) => { this.pendingCommandApprovals.set(id, { resolve }); });
+    if (approved) allowed.add(host);
+    return approved;
+  }
+
   async toolFetchUrl(url) {
     try {
       // Follow redirects MANUALLY so every hop is re-validated — otherwise a public
@@ -203,6 +228,11 @@ class NetSafetyMethods {
         if (!/^https?:$/i.test(parsed.protocol)) return 'Fetch error: only http/https URLs are allowed';
         const h = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
         if (this._isBlockedHost(h)) return 'Fetch error: fetching private or local addresses is not allowed';
+        // Every hop, not just the first: an open redirect on an allowed host
+        // would otherwise forward the address on to one nobody approved.
+        if (!(await this._fetchHostGate(current, h))) {
+          return `Not fetched: the user did not approve reading ${h}. Do not retry it; carry on without it, or ask the user with ask_user.`;
+        }
         const pinned = await this._resolveSafeAddress(h);
         if (pinned.blocked) {
           return 'Fetch error: this hostname resolves to a private or local address — fetching it is not allowed';

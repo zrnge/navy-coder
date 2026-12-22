@@ -84,7 +84,6 @@ const settingApiBase = document.querySelector('#settingApiBase');
 const settingApiKey = document.querySelector('#settingApiKey');
 const settingSearchApiKey = document.querySelector('#settingSearchApiKey');
 const settingTemperature = document.querySelector('#settingTemperature');
-const settingMaxIter = document.querySelector('#settingMaxIter');
 const settingEditFormat = document.querySelector('#settingEditFormat');
 const settingSystemPrompt = document.querySelector('#settingSystemPrompt');
 const settingSpeechVoice = document.querySelector('#settingSpeechVoice');
@@ -362,6 +361,11 @@ sendButton.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
     vscode.postMessage({ type: 'stop' });
+    // Immediate feedback: killing a running command takes a beat, and with no
+    // sign the click registered it reads as "Stop does nothing" and gets
+    // jabbed again. 'done'/'aborted' clears this.
+    if (statusText) statusText.textContent = 'Stopping…';
+    sendButton.classList.add('stopping');
   }
 });
 
@@ -952,6 +956,9 @@ const PROVIDER_DEFAULTS = {
   qwen:       { base: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', needsKey: true, baseHint: 'Alibaba DashScope international endpoint. Use https://dashscope.aliyuncs.com/compatible-mode/v1 for a mainland-China account.' },
   minimax:    { base: 'https://api.minimax.io/v1',                     needsKey: true,  baseHint: 'MiniMax international endpoint. Use https://api.minimax.chat/v1 for a mainland-China account. (api.minimaxi.com is the older host and rejects current keys.)' },
   mimo:       { base: 'https://api.xiaomimimo.com/v1',                 needsKey: true,  baseHint: 'Xiaomi MiMo endpoint. Edit only for a proxy/gateway.' },
+  deepinfra:  { base: 'https://api.deepinfra.com/v1/openai',           needsKey: true,  baseHint: 'DeepInfra OpenAI-compatible endpoint. Edit only for a proxy/gateway.' },
+  opencode:   { base: 'https://opencode.ai/inference/openai/v1',       needsKey: true,  baseHint: 'OpenCode Zen (pay-as-you-go) endpoint. For an OpenCode Go subscription, pick the OpenCode Go provider instead.' },
+  'opencode-go': { base: 'https://opencode.ai/inference/go/openai/v1', needsKey: true,  baseHint: 'OpenCode Go (subscription) endpoint. For pay-as-you-go credits, pick the OpenCode Zen provider instead.' },
   custom:     { base: '',                                              needsKey: false, baseHint: 'Full base URL of your OpenAI-compatible API endpoint.' },
 };
 
@@ -1031,6 +1038,127 @@ settingProvider?.addEventListener('change', () => updateSettingsFieldVisibility(
 // API Key), so the panel has to re-evaluate immediately, not only on save.
 settingOllamaMode?.addEventListener('change', () => updateSettingsFieldVisibility(false));
 
+// ── Specialists (multimodal router) ───────────────────────────────────────────
+// Rule-builder for navy.specialists: each row is a task category, a provider,
+// and one of that provider's models (fetched live, like the main model picker).
+// The main model hands a sub-task to the matching specialist via consult_specialist.
+const PRESET_CATEGORY_IDS = ['vision', 'audio', 'web', 'terminal', 'reverse', 'game', 'security', 'decision', 'docs', 'data'];
+const specialistModelCache = {};        // provider → [model names] from the last fetch
+const specialistModelFetched = {};      // provider → true once a reply has arrived
+const specialistModelErrors = {};       // provider → why the last listing failed, if it did
+
+function fillCategoryDatalist() {
+  const dl = document.getElementById('specialistCategories');
+  if (!dl || dl.childElementCount) return;
+  dl.innerHTML = PRESET_CATEGORY_IDS.map(id => `<option value="${id}"></option>`).join('');
+}
+
+// A provider <select> cloned from the main settings one, so the two never drift.
+function specialistProviderSelect(selected) {
+  const sel = document.createElement('select');
+  sel.className = 'setting-select spec-provider';
+  sel.innerHTML = (settingProvider?.innerHTML) || '<option value="ollama">Ollama</option>';
+  sel.value = selected || settingProvider?.value || 'ollama';
+  return sel;
+}
+
+// Puts the right model control in a row: a <select> of the provider's models
+// when we have them, otherwise a text box so a provider without a listable key
+// is never a dead end. Preserves the row's chosen model either way.
+function paintModelControl(row) {
+  const provider = row.querySelector('.spec-provider')?.value || '';
+  const chosen = row.dataset.model || '';
+  const wrap = row.querySelector('.spec-model-wrap');
+  if (!wrap) return;
+  const models = specialistModelCache[provider] || [];
+  const fetched = specialistModelFetched[provider];
+  if (models.length) {
+    const opts = [...new Set([chosen, ...models].filter(Boolean))];
+    wrap.innerHTML = `<select class="setting-select spec-model">${opts.map(m =>
+      `<option value="${escapeHtml(m)}"${m === chosen ? ' selected' : ''}>${escapeHtml(m)}</option>`).join('')}</select>`;
+  } else {
+    const error = specialistModelErrors[provider];
+    const hint = error ? `could not list models (${error.slice(0, 60)}) — type the name`
+      : fetched ? 'no models listed — type the name' : 'loading… or type the name';
+    wrap.innerHTML = `<input type="text" class="setting-input spec-model" placeholder="${hint}" value="${escapeHtml(chosen)}" />`;
+  }
+  wrap.querySelector('.spec-model')?.addEventListener('change', (e) => { row.dataset.model = e.target.value; });
+  wrap.querySelector('.spec-model')?.addEventListener('input', (e) => { row.dataset.model = e.target.value; });
+}
+
+function requestSpecialistModels(provider) {
+  // Cached only once something came back: an empty list is usually a missing
+  // key or an unreachable server, and is asked for again next time - it used
+  // to stick until the panel was reloaded, even after the key was added.
+  if (!provider || specialistModelCache[provider]?.length) return;
+  vscode.postMessage({ type: 'getSpecialistModels', provider });
+}
+
+function createSpecialistRow(spec) {
+  const s = spec || {};
+  const row = document.createElement('div');
+  row.className = 'specialist-row';
+  row.dataset.model = s.model || '';
+
+  const cat = document.createElement('input');
+  cat.type = 'text';
+  cat.className = 'setting-input spec-category';
+  cat.setAttribute('list', 'specialistCategories');
+  cat.placeholder = 'vision, audio, web…';
+  cat.value = s.category || '';
+
+  const prov = specialistProviderSelect(s.provider);
+  const modelWrap = document.createElement('div');
+  modelWrap.className = 'spec-model-wrap';
+
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'spec-remove';
+  remove.title = 'Remove this specialist';
+  remove.textContent = '×';
+  remove.addEventListener('click', () => row.remove());
+
+  row.appendChild(cat);
+  row.appendChild(prov);
+  row.appendChild(modelWrap);
+  row.appendChild(remove);
+
+  prov.addEventListener('change', () => {
+    row.dataset.model = '';                 // provider changed → old model no longer applies
+    paintModelControl(row);
+    requestSpecialistModels(prov.value);
+  });
+
+  paintModelControl(row);
+  requestSpecialistModels(prov.value);
+  return row;
+}
+
+function renderSpecialistRows(list) {
+  const host = document.getElementById('specialistRows');
+  if (!host) return;
+  fillCategoryDatalist();
+  host.innerHTML = '';
+  for (const spec of (Array.isArray(list) ? list : [])) host.appendChild(createSpecialistRow(spec));
+}
+
+function collectSpecialistRows() {
+  const host = document.getElementById('specialistRows');
+  if (!host) return [];
+  const out = [];
+  for (const row of host.querySelectorAll('.specialist-row')) {
+    const category = (row.querySelector('.spec-category')?.value || '').trim();
+    const provider = row.querySelector('.spec-provider')?.value || '';
+    const model = (row.querySelector('.spec-model')?.value || '').trim();
+    if (category && provider && model) out.push({ category, provider, model });
+  }
+  return out;
+}
+
+document.getElementById('addSpecialistBtn')?.addEventListener('click', () => {
+  document.getElementById('specialistRows')?.appendChild(createSpecialistRow({}));
+});
+
 settingsForm?.addEventListener('submit', (e) => {
   e.preventDefault();
   // If the URL box still holds the provider's own default, save '' — an explicit
@@ -1045,7 +1173,6 @@ settingsForm?.addEventListener('submit', (e) => {
     ollamaMode:   settingOllamaMode?.value    || 'local',
     apiBase:      rawBase === provDefault ? '' : rawBase,
     temperature:  settingTemperature?.value  ?? 0.2,
-    maxIter:      settingMaxIter?.value      ?? 15,
     editFormat:   settingEditFormat?.value   || 'search-replace',
     systemPrompt: settingSystemPrompt?.value || '',
     speechVoice:  settingSpeechVoice?.value  || '',
@@ -1058,6 +1185,7 @@ settingsForm?.addEventListener('submit', (e) => {
   if (!apiKeyVal.includes('••••')) settings.apiKey = apiKeyVal;
   const searchKeyVal = settingSearchApiKey?.value || '';
   if (!searchKeyVal.includes('••••')) settings.searchApiKey = searchKeyVal;
+  settings.specialists = collectSpecialistRows();
   vscode.postMessage({ type: 'saveSettings', settings });
   if (settingsPanel) settingsPanel.style.display = 'none';
 });
@@ -1334,7 +1462,8 @@ window.addEventListener('message', (event) => {
       for (const b of [...activeAssistantMessage.querySelectorAll('.message-bubble')]) {
         if (!b.innerHTML.trim()) b.remove();
       }
-      if (!activeAssistantMessage.querySelector('.message-bubble, .activity-log, .activity-log-collapsed, .think-block')) {
+      // .earlier-steps: a long turn whose steps were folded away still has them.
+      if (!activeAssistantMessage.querySelector('.message-bubble, .activity-log, .activity-log-collapsed, .think-block, .earlier-steps')) {
         activeAssistantMessage.remove();
         activeAssistantMessage = null;
       } else {
@@ -1364,21 +1493,6 @@ window.addEventListener('message', (event) => {
       const p = 'Continue the task — the previous turn was interrupted by a provider error. Pick up exactly where you left off; files already changed are done, do not redo them.';
       addMessage('user', p);
       vscode.postMessage({ type: 'ask', prompt: p, continues: true });
-    });
-    messagesEl.appendChild(btn);
-    scrollToBottom();
-  }
-
-  if (message.type === 'capReached') {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'continue-btn';
-    btn.textContent = `Continue (reached ${message.steps}-step limit)`;
-    btn.addEventListener('click', () => {
-      btn.remove();
-      const continuePrompt = 'Continue the task — you were cut off at the step limit. Pick up exactly where you left off and finish what you started.';
-      addMessage('user', continuePrompt);
-      vscode.postMessage({ type: 'ask', prompt: continuePrompt, continues: true });
     });
     messagesEl.appendChild(btn);
     scrollToBottom();
@@ -1531,7 +1645,7 @@ window.addEventListener('message', (event) => {
   }
 
   if (message.type === 'pendingDiff') {
-    addPendingDiffCard(message.id, message.path, message.oldText, message.newText);
+    addPendingDiffCard(message.id, message.path, message.oldText, message.newText, message.warning);
   }
 
   if (message.type === 'pendingCommand') {
@@ -1540,7 +1654,7 @@ window.addEventListener('message', (event) => {
       activeTermCard.statusEl.textContent = 'awaiting approval';
       activeTermCard.statusEl.className = 'term-status running';
     }
-    addPendingCommandCard(message.id, message.command);
+    addPendingCommandCard(message.id, message.command, { reason: message.reason, hosts: message.hosts, title: message.title });
   }
 
   // A seeded command the extension accepted (/playthrough), as the message the
@@ -1554,7 +1668,7 @@ window.addEventListener('message', (event) => {
   // Navy is asking something. The card takes the answer; the composer works
   // too, and the extension treats what is typed there as the answer.
   if (message.type === 'pendingQuestion') {
-    addQuestionCard(message.id, message.question, message.options || []);
+    addQuestionCard(message.id, message.question, message.options || [], undefined, message.questions);
   }
 
   if (message.type === 'questionResolved') {
@@ -1623,7 +1737,6 @@ window.addEventListener('message', (event) => {
     if (settingSearchApiKey) settingSearchApiKey.value = s.searchApiKey || '';
     if (settingApiBase)      settingApiBase.value      = s.apiBase      || '';
     if (settingTemperature)  settingTemperature.value  = s.temperature  ?? 0.2;
-    if (settingMaxIter)      settingMaxIter.value      = s.maxIter      ?? 15;
     if (settingEditFormat)   settingEditFormat.value   = s.editFormat   || 'search-replace';
     if (settingSystemPrompt) settingSystemPrompt.value = s.systemPrompt || '';
     // Clamped here as well as in the manifest: this multiplies playback speed,
@@ -1634,6 +1747,17 @@ window.addEventListener('message', (event) => {
     if (settingSpeechRate) settingSpeechRate.value = _speechRate;
     populateVoiceOptions();
     updateSettingsFieldVisibility(false);
+    renderSpecialistRows(s.specialists);
+  }
+
+  if (message.type === 'specialistModels') {
+    specialistModelCache[message.provider] = Array.isArray(message.models) ? message.models : [];
+    specialistModelFetched[message.provider] = true;
+    specialistModelErrors[message.provider] = message.error ? String(message.error) : '';
+    // Repaint every row on this provider so its model dropdown fills in.
+    for (const row of document.querySelectorAll('.specialist-row')) {
+      if ((row.querySelector('.spec-provider')?.value || '') === message.provider) paintModelControl(row);
+    }
   }
 
   if (message.type === 'slashCommands') {
@@ -1663,6 +1787,12 @@ window.addEventListener('message', (event) => {
     // to cancel and its Cancel button goes rather than staying on as a control
     // that would quietly do nothing.
     clearQueuedMark(message.id);
+  }
+
+  if (message.type === 'queueDelivered') {
+    // Delivered into the turn that is running, at its next step.
+    setQueuedBadge(message.remaining);
+    markArticleDelivered(message.id);
   }
 
   if (message.type === 'queueCancelled') {
@@ -1796,7 +1926,24 @@ window.addEventListener('message', (event) => {
     addSystemMessage(message.note.replace(/^_|_$/g, ''));
   }
 
+  if (message.type === 'goalUpdate') {
+    renderGoalBar(message.goal || null);
+  }
+
+  if (message.type === 'goalCheck') {
+    appendTurnCard(buildGoalCheckCard(message));
+    scrollToBottom();
+  }
+
+  // The running turn was compacted (src/auto-compact.js): said where it
+  // happened, with the summary the model now works from one click away.
+  if (message.type === 'autoCompacted') {
+    appendTurnCard(buildAutoCompactNote(message));
+    scrollToBottom();
+  }
+
   if (message.type === 'stepProgress') {
+    foldEarlierSteps(activeAssistantMessage);
     if (statusText) statusText.textContent = `Working… (step ${message.step})`;
     if (stepBadgeEl) {
       stepBadgeEl.textContent = `step ${message.step}`;
@@ -2054,6 +2201,11 @@ function appendBgProcessOutput(id, chunk, isStderr) {
   if (!refs) {
     const el = document.createElement('div');
     el.className = 'message message-bg-process';
+    // The output is collapsed by default: the same process is shown live in the
+    // dock just above the composer (with its own Stop), so an always-open
+    // output pane here only buried the last reply under a long-lived dev
+    // server/watcher pinned at the bottom of the transcript. One line now,
+    // click to read its output inline.
     el.innerHTML = `
       <div class="bg-task-header">
         <span class="bg-task-badge">${icon('process')} PROC</span>
@@ -2061,7 +2213,10 @@ function appendBgProcessOutput(id, chunk, isStderr) {
         <span class="bg-task-status running">${icon('running')} running</span>
         <button class="bg-task-abort bg-proc-stop" title="Stop process" aria-label="Stop process">${icon('close')}</button>
       </div>
-      <pre class="bg-process-output"></pre>`;
+      <details class="bg-task-details bg-proc-log-wrap">
+        <summary class="bg-task-summary">Show output</summary>
+        <pre class="bg-process-output"></pre>
+      </details>`;
     // Background TASKS had an abort button; background PROCESSES did not, even
     // though kill_process exists — a stray dev server started by start_process
     // could only be stopped by asking the model to do it.
@@ -2117,6 +2272,127 @@ function markBgProcessDone(id, exitCode) {
 // the card, and clicking the row scrolls to the card itself.
 const taskDockEl = document.querySelector('#taskDock');
 const runningTasks = new Map(); // key → { label, detail, status, stop, cardEl }
+
+// ── /goal ──────────────────────────────────────────────────────────────────
+// The goal bar shows the chat's goal for as long as it has one (src/goal.js):
+// what it is, whether it is being worked on, checked, met or paused, and why
+// the last check said what it said. Its buttons resume and clear it - the same
+// as typing /goal resume or /goal clear.
+const goalBarEl = document.querySelector('#goalBar');
+
+function renderGoalBar(goal) {
+  if (!goalBarEl) return;
+  goalBarEl.innerHTML = '';
+  if (!goal) { goalBarEl.hidden = true; delete goalBarEl.dataset.status; return; }
+  goalBarEl.hidden = false;
+  goalBarEl.dataset.status = goal.status;
+
+  const row = document.createElement('div');
+  row.className = 'goal-bar-row';
+  const mark = document.createElement('span');
+  mark.className = 'goal-bar-icon';
+  mark.innerHTML = icon('goal');
+  const text = document.createElement('span');
+  text.className = 'goal-bar-text';
+  text.textContent = goal.text;
+  text.title = goal.text + (goal.check ? `\nVerified by: ${goal.check}` : '');
+  const status = document.createElement('span');
+  status.className = 'goal-bar-status';
+  const checks = Number(goal.attempts) || 0;
+  status.textContent = goal.label + (checks ? ` · ${checks} check${checks === 1 ? '' : 's'}` : '')
+    + (goal.spend ? ` · ${goal.spend}` : '');
+  // Spend against a budget is worth a warning before it pauses the goal.
+  status.classList.toggle('near-budget', Boolean(goal.budget) && Number(goal.runSpent) >= goal.budget * 0.8);
+  row.append(mark, text, status);
+
+  // The goal works in its own tab; this bar follows it from here. Open goes
+  // there - to watch it, or to answer what it is waiting on.
+  if (goal.elsewhere && goal.sessionId) {
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'goal-bar-btn goal-bar-open';
+    open.textContent = 'Open';
+    open.title = 'Go to the tab this goal is working in';
+    open.addEventListener('click', () => switchToSessionTab(goal.sessionId));
+    row.appendChild(open);
+  }
+
+  if (goal.status === 'paused') {
+    const resume = document.createElement('button');
+    resume.type = 'button';
+    resume.className = 'goal-bar-btn goal-bar-resume';
+    resume.textContent = 'Resume';
+    resume.title = 'Keep working toward this goal';
+    resume.addEventListener('click', () => vscode.postMessage({
+      type: 'goalAction', action: 'resume', includeContext: includeContext ? includeContext.checked : true,
+    }));
+    row.appendChild(resume);
+  }
+  // Met is the verifier's word, and it can be wrong. Reopen starts the command
+  // in the composer, for you to say what is still wrong.
+  if (goal.status === 'met') {
+    const reopen = document.createElement('button');
+    reopen.type = 'button';
+    reopen.className = 'goal-bar-btn goal-bar-reopen';
+    reopen.textContent = 'Reopen';
+    reopen.title = 'Not actually met? Say what is still wrong and Navy keeps working';
+    reopen.addEventListener('click', () => {
+      if (!promptInput) return;
+      promptInput.value = '/goal reopen ';
+      promptInput.dispatchEvent(new Event('input'));
+      promptInput.focus();
+      promptInput.selectionStart = promptInput.selectionEnd = promptInput.value.length;
+    });
+    row.appendChild(reopen);
+  }
+  const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.className = 'goal-bar-btn goal-bar-clear';
+  clear.innerHTML = icon('close');
+  clear.title = goal.status === 'met' ? 'Dismiss' : 'Clear this goal';
+  clear.setAttribute('aria-label', clear.title);
+  clear.addEventListener('click', () => vscode.postMessage({ type: 'goalAction', action: 'clear' }));
+  row.appendChild(clear);
+  goalBarEl.appendChild(row);
+
+  if (goal.lastReason) {
+    const reason = document.createElement('div');
+    reason.className = 'goal-bar-reason';
+    const first = String(goal.lastReason).split('\n').map(l => l.trim()).find(Boolean) || '';
+    reason.textContent = first;
+    reason.title = goal.lastReason;
+    goalBarEl.appendChild(reason);
+  }
+}
+
+// One goal check, inside the turn where it happened: the model tried to
+// finish, and this is what Navy found. Below it, the model's next attempt.
+function buildGoalCheckCard(m) {
+  const el = document.createElement('div');
+  el.className = 'goal-check ' + (m.met ? 'met' : m.paused ? 'paused' : 'not-met');
+  const head = document.createElement('div');
+  head.className = 'goal-check-head';
+  const verdict = m.met ? 'met' : m.paused ? 'could not be verified - goal paused' : 'not met yet - sent back to keep working';
+  const how = m.via === 'check' ? 'by the check command' : 'by the verifier';
+  const mark = document.createElement('span');
+  mark.className = 'goal-check-mark';
+  mark.innerHTML = icon('goal');
+  head.appendChild(mark);
+  const label = document.createElement('span');
+  label.textContent = `Goal check ${Number(m.attempt) || 1}: ${verdict}`;
+  const via = document.createElement('span');
+  via.className = 'goal-check-via';
+  via.textContent = how;
+  head.append(label, via);
+  el.appendChild(head);
+  if (m.reason) {
+    const body = document.createElement('div');
+    body.className = 'goal-check-reason';
+    body.textContent = String(m.reason);
+    el.appendChild(body);
+  }
+  return el;
+}
 
 function setRunningTask(key, task) {
   runningTasks.set(key, { ...(runningTasks.get(key) || {}), ...task });
@@ -2290,7 +2566,7 @@ function setRunProjectReady(url) {
     urlEl.innerHTML =
       `<span class="rp-dot"></span>` +
       (safeUrl ? `<a class="rp-link" href="${escapeHtml(safeUrl)}" title="${escapeHtml(safeUrl)}">${escapeHtml(safeUrl)}</a>` : `<span class="rp-link">${escapeHtml(url)}</span>`) +
-      `<button class="rp-open-btn" data-url="${escapeHtml(safeUrl || url)}">Open ${icon('external')}</button>`;
+      (safeUrl ? `<button class="rp-open-btn" data-url="${escapeHtml(safeUrl)}">Open ${icon('external')}</button>` : '');
     urlEl.querySelector('.rp-open-btn')?.addEventListener('click', (e) => {
       vscode.postMessage({ type: 'openUrl', url: e.currentTarget.dataset.url });
     });
@@ -2356,7 +2632,7 @@ const SLASH_COMMANDS = [
   { cmd: '/search',          label: 'Web Search',    iconName: 'web', desc: 'Search the web for an answer',            prompt: 'Search the web for: ' },
   { cmd: '/run',             label: 'Run Project',   iconName: 'run',  desc: 'Start this project locally in background', prompt: 'Detect and run this project using the run_project tool. Tell me the URL so I can open it.' },
   { cmd: '/playthrough',     label: 'Playthrough',   iconName: 'web',  desc: 'Visually test this project in Chrome', hint: 'or pass a URL', prompt: '/playthrough ' },
-  { cmd: '/reverse',         label: 'Reverse',       iconName: 'debug', desc: 'Clean-room reverse-engineer a binary or app', hint: 'or pass a path', prompt: '/reverse ' },
+  { cmd: '/goal',            label: 'Goal',          iconName: 'goal', desc: 'Keep going until a goal is verified', hint: 'goal [--check "cmd"]', prompt: '/goal ' },
   { cmd: '/bg',              label: 'Background',    iconName: 'background', desc: 'Run a task in background (non-blocking)',  prompt: '/bg ' },
 ];
 
@@ -2777,6 +3053,16 @@ function renderSymbolDropdown(symbols) {
   syncComboboxState();
 }
 
+// Attached text files as the code blocks the model reads - one place, for a
+// message and for /goal alike.
+function attachedTextBlocks() {
+  return attachedTexts.map(f => {
+    const ext = f.name.split('.').pop();
+    const truncated = f.content.length > 12000;
+    return `[Attached: ${f.name}${truncated ? ' — TRUNCATED to first 12,000 of ' + f.content.length + ' characters' : ''}]\n\`\`\`${ext}\n${f.content.slice(0, 12000)}\n\`\`\``;
+  }).join('\n\n');
+}
+
 function sendPrompt() {
   // A command typed out in full — `/triage auth` — is expanded here rather
   // than sent literally. Picking from the menu already put the prompt in the
@@ -2871,30 +3157,35 @@ function sendPrompt() {
     return;
   }
 
-  // /reverse drives a clean-room reverse-engineering turn (the brief lives in
-  // the extension, which also collects the target type, language and feature
-  // through native dialogs). A path MAY be typed after it; without one, the
-  // extension opens a file picker. Seeded like /playthrough, not a template.
-  if (prompt === '/reverse' || prompt.startsWith('/reverse ')) {
-    const arg = prompt.slice('/reverse'.length).trim();
+  // /goal is seeded like /playthrough: the extension owns the brief and the
+  // loop that holds the turn open until the goal is met. Bare /goal, /goal
+  // clear and /goal resume are handled there too, so the menu offers one entry.
+  if (prompt === '/goal' || prompt.startsWith('/goal ')) {
+    const arg = prompt.slice('/goal'.length).trim();
     const queueId = 'q' + (++queueSeq) + '_' + Date.now();
     promptInput.value = '';
     promptInput.style.height = 'auto';
     updateSendButton();
-    vscode.postMessage({ type: 'runReverseEngineer', arg, queueId });
+    // What a normal message carries, so "/goal fix this file" knows the file,
+    // and attachments go to the goal instead of waiting for the next message.
+    vscode.postMessage({
+      type: 'runGoal', arg, queueId,
+      includeContext: includeContext ? includeContext.checked : true,
+      model: modelSelect?.value || '',
+      attachedFiles,
+      images: pastedImages.map(i => i.dataUrl),
+      attachedText: attachedTextBlocks(),
+    });
+    pastedImages = [];
+    attachedTexts = [];
+    renderImagePreviews();
+    renderAttachedTextChips();
     return;
   }
 
   // Build the final prompt — prepend attached text-file contents as code blocks.
   let finalPrompt = prompt;
-  if (attachedTexts.length > 0) {
-    const blocks = attachedTexts.map(f => {
-      const ext = f.name.split('.').pop();
-      const truncated = f.content.length > 12000;
-      return `[Attached: ${f.name}${truncated ? ' — TRUNCATED to first 12,000 of ' + f.content.length + ' characters' : ''}]\n\`\`\`${ext}\n${f.content.slice(0, 12000)}\n\`\`\``;
-    }).join('\n\n');
-    finalPrompt = blocks + '\n\n' + prompt;
-  }
+  if (attachedTexts.length > 0) finalPrompt = attachedTextBlocks() + '\n\n' + prompt;
 
   const article = addMessage('user', prompt, attachedTexts.map(f => f.name), pastedImages.length, Date.now());
   promptInput.value = '';
@@ -2977,6 +3268,7 @@ function setBusy(busy) {
   if (sendIcon) { if (busy) sendIcon.setAttribute('hidden', ''); else sendIcon.removeAttribute('hidden'); }
   if (stopIcon) { if (busy) stopIcon.removeAttribute('hidden'); else stopIcon.setAttribute('hidden', ''); }
   sendButton.classList.toggle('stop-mode', busy);
+  if (!busy) sendButton.classList.remove('stopping');
   sendButton.setAttribute('aria-label', busy ? 'Stop' : 'Send message');
   sendButton.title = busy ? 'Stop' : 'Send';
   if (clearButton) clearButton.style.display = busy ? 'none' : '';
@@ -3052,6 +3344,59 @@ function restoreArchivedMessages() {
 // Called when a turn ends — never mid-stream, so nothing being written to is
 // ever moved, and the active/last assistant message (always the newest) can not
 // be caught by a trim that only ever takes from the oldest end.
+// ── Folding a long turn's earlier steps ─────────────────────────────────────
+// trimLiveTranscript below bounds the transcript by whole replies, at the end of
+// a turn. One long turn - a /goal of a thousand steps - is a single reply, so
+// nothing bounded it: its cards, activity logs and thinking blocks piled up to
+// ~29,000 elements and the panel froze for a second every few seconds while it
+// ran. Once a reply holds FOLD_AT pieces, all but the latest FOLD_KEEP move out
+// of the page into a fragment (not hidden - out, so the browser lays out and
+// restyles none of them), behind one "Show N earlier steps" button that puts
+// them back. Anything live or waiting on you is never folded: an approval card,
+// an open question, a running command, the bubble being written.
+const FOLD_AT = 120;
+const FOLD_KEEP = 40;
+
+function isLiveOrPending(el) {
+  if (!el || el === activeAssistantBubble || el === activeThinkingEl) return true;
+  if (currentActivityRowEl && el.contains(currentActivityRowEl)) return true;
+  if (el.matches?.('.question-card:not([data-settled])')) return true;
+  return Boolean(el.querySelector?.('.diff-actions, .command-actions, .question-card:not([data-settled]), .term-status.running'));
+}
+
+function foldEarlierSteps(msgEl) {
+  if (!msgEl || msgEl.dataset.foldOff) return;
+  const pieces = [...msgEl.children].filter(c =>
+    !c.classList.contains('message-header') && !c.classList.contains('earlier-steps') && !c.classList.contains('message-actions'));
+  if (pieces.length <= FOLD_AT) return;
+  const fold = pieces.slice(0, pieces.length - FOLD_KEEP).filter(c => !isLiveOrPending(c));
+  if (!fold.length) return;
+  let holder = msgEl.querySelector(':scope > .earlier-steps');
+  if (!holder) {
+    holder = document.createElement('div');
+    holder.className = 'earlier-steps';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'earlier-steps-btn';
+    btn.addEventListener('click', () => {
+      // Back where they were, in order, and this reply is not folded again -
+      // you asked to see it.
+      msgEl.dataset.foldOff = '1';
+      holder.after(holder._frag);
+      holder.remove();
+      scheduleChatNav();
+    });
+    holder.appendChild(btn);
+    holder._frag = document.createDocumentFragment();
+    holder._count = 0;
+    const header = msgEl.querySelector(':scope > .message-header');
+    if (header) header.after(holder); else msgEl.prepend(holder);
+  }
+  for (const el of fold) holder._frag.appendChild(el);   // moves it out of the page, oldest first
+  holder._count += fold.length;
+  holder.firstElementChild.textContent = `Show ${holder._count} earlier step${holder._count === 1 ? '' : 's'} of this turn`;
+}
+
 function trimLiveTranscript() {
   if (!messagesEl) return;
   const articles = messagesEl.querySelectorAll('article.message');
@@ -3122,7 +3467,7 @@ function replayDrawnCard(card) {
   } else if (card.kind === 'image') {
     addImageCard(card);
   } else if (card.kind === 'question') {
-    addQuestionCard('', card.question, card.options || [], card.answer || 'cancelled');
+    addQuestionCard('', card.question, card.options || [], card.answer || 'cancelled', card.questions);
   }
 }
 
@@ -3316,6 +3661,10 @@ function renderHistoryItem(item) {
     // Attachment/image badges are part of what the question WAS — replayed
     // from the persisted message rather than dropped on restore.
     addMessage('user', item.text, item.attachments || [], item.images || 0, item.ts || null);
+    // What was sent into this turn while it ran, after the request it joined.
+    for (const added of Array.isArray(item.added) ? item.added : []) {
+      if (added && added.text) demoteToDelivered(addMessage('user', String(added.text), [], 0, added.ts || null));
+    }
   } else if (item.role === 'assistant') {
     renderAssistantTurn(item);
     // The plan as it stood when the turn ended. Rendered before the change
@@ -3856,10 +4205,13 @@ function addMessage(role, text, attachedFileNames = [], imageCount = 0, ts = nul
     // question. The protocol keeps the accurate name — the extension really
     // does rewind, and the confirmation says plainly what is discarded.
     if (role === 'user') {
-      const myIndex = messageIndex;
+      // Read at click time, not captured: a message delivered into a running
+      // turn is not a message of its own, so the ones after it move up by one
+      // (see markArticleDelivered).
+      article.dataset.msgIndex = String(messageIndex);
       const editBtn = mkAction('msg-edit-btn', 'Edit this message — discards it and everything after', 'edit');
       editBtn.addEventListener('click', () => {
-        vscode.postMessage({ type: 'rewindTo', index: myIndex });
+        vscode.postMessage({ type: 'rewindTo', index: Number(article.dataset.msgIndex) });
       });
     }
 
@@ -3949,6 +4301,43 @@ function clearQueuedMark(id) {
   if (!article) return;
   article.classList.remove('is-queued');
   article.querySelector('.msg-queue-row')?.remove();
+}
+
+// A message that went INTO the running turn rather than waiting for it to end.
+// It is saved with that turn's request, not as a message of its own, so it has
+// no Edit (editing the turn's request covers it) and every message after it
+// moves up one place in the numbering Edit uses.
+function demoteToDelivered(article) {
+  if (!article || article.classList.contains('is-delivered')) return;
+  article.classList.add('is-delivered');
+  article.querySelector('.msg-edit-btn')?.remove();
+  if (article.dataset.msgIndex !== undefined) {
+    delete article.dataset.msgIndex;
+    for (const later of messagesEl.querySelectorAll('article.message.user[data-msg-index]')) {
+      if (article.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) {
+        later.dataset.msgIndex = String(Number(later.dataset.msgIndex) - 1);
+      }
+    }
+    messageIndex = Math.max(0, messageIndex - 1);
+  }
+  let row = article.querySelector('.msg-queue-row');
+  if (row) row.innerHTML = '';
+  else {
+    row = document.createElement('div');
+    row.className = 'msg-queue-row';
+    article.appendChild(row);
+  }
+  const tag = document.createElement('span');
+  tag.className = 'msg-queue-tag delivered';
+  tag.textContent = 'Sent to Navy while it was working';
+  row.appendChild(tag);
+}
+
+function markArticleDelivered(id) {
+  const article = findQueuedArticle(id);
+  if (!article) return;
+  article.classList.remove('is-queued');
+  demoteToDelivered(article);
 }
 
 // Cancelled for real. The bubble stays — it is the user's own text, and
@@ -4666,6 +5055,29 @@ function addSystemMessage(text) {
 // The marker left where the condensed turns used to be. The summary is what Navy
 // carries forward from here, so it is shown - collapsed, but there to check -
 // instead of asking anyone to trust a digest they cannot see.
+// "128k", "9.4k", "812": an estimate, so no false precision.
+function shortTokens(n) {
+  const v = Number(n) || 0;
+  if (v >= 100000) return Math.round(v / 1000) + 'k';
+  if (v >= 1000) return (Math.round(v / 100) / 10) + 'k';
+  return String(Math.round(v));
+}
+
+function buildAutoCompactNote(m) {
+  const el = document.createElement('details');
+  el.className = 'compact-notice compact-auto';
+  const head = document.createElement('summary');
+  const steps = Number(m.steps) || 0;
+  head.textContent = `Context auto-compacted — ${steps} earlier step${steps === 1 ? '' : 's'} summarised`
+    + ` (~${shortTokens(m.before)} → ~${shortTokens(m.after)} tokens)`;
+  el.appendChild(head);
+  const body = document.createElement('div');
+  body.className = 'compact-notice-body';
+  body.textContent = (m.mechanical ? 'The summary could not be written, so Navy kept one line per step:\n\n' : '') + String(m.summary || '');
+  el.appendChild(body);
+  return el;
+}
+
 function addCompactNotice(count, summary) {
   const el = document.createElement('details');
   el.className = 'compact-notice';
@@ -6357,17 +6769,19 @@ function finalizeTermCard(result, streamId) {
   scrollToBottom();
 }
 
-function addPendingDiffCard(id, filePath, oldText, newText) {
+function addPendingDiffCard(id, filePath, oldText, newText, warning) {
   const { html, added, removed } = renderDiff(oldText || '', newText || '');
-  return buildDiffCard(id, filePath, html, added, removed);
+  return buildDiffCard(id, filePath, html, added, removed, warning);
 }
 
 // The card itself, around an already-rendered body: a live diff is rendered
 // from the two texts, a restored one from the hunks its turn saved (see
 // renderStoredDiff). Returns the card.
-function buildDiffCard(id, filePath, html, added, removed) {
+// `warning`: why this change needs a closer look than an ordinary edit - set
+// for a file something else will run (a git hook, .vscode/tasks.json).
+function buildDiffCard(id, filePath, html, added, removed, warning) {
   const card = document.createElement('div');
-  card.className = 'diff-card';
+  card.className = 'diff-card' + (warning ? ' runs-on-its-own' : '');
   card.dataset.diffId = id;
 
   const header = document.createElement('div');
@@ -6399,6 +6813,13 @@ function buildDiffCard(id, filePath, html, added, removed) {
     vscode.postMessage({ type: 'openDiffFile', path: filePath });
   });
   card.appendChild(header);
+  if (warning) {
+    const why = document.createElement('div');
+    why.className = 'scope-reason';
+    why.setAttribute('role', 'alert');
+    why.textContent = String(warning);
+    card.appendChild(why);
+  }
 
   // Action buttons come BEFORE the diff body so they are always visible at the top.
   const actions = document.createElement('div');
@@ -6504,7 +6925,7 @@ function markDiffResolved(card, approved) {
 // "Something else" takes anything they are not among. The card settles into
 // what was chosen, and is kept with the turn, so a reopened chat still shows
 // the question and the answer that shaped what happened next.
-function addQuestionCard(id, question, options, settled) {
+function addQuestionCard(id, question, options, settled, questions) {
   const card = document.createElement('div');
   card.className = 'question-card';
   card.dataset.questionId = id || '';
@@ -6513,6 +6934,12 @@ function addQuestionCard(id, question, options, settled) {
   head.className = 'question-head';
   head.textContent = String(question || '');
   card.appendChild(head);
+
+  // Something only the person has (a URL, a name, a key), or several things at
+  // once: a form rather than a row of buttons.
+  if (Array.isArray(questions) && questions.length) {
+    return buildQuestionForm(card, id, question, questions, settled);
+  }
 
   const list = document.createElement('div');
   list.className = 'question-options';
@@ -6592,6 +7019,7 @@ function settleQuestionCard(id, answer, known) {
   const card = known || (id && document.querySelector(`.question-card[data-question-id="${id}"]`));
   if (!card) return;
   card.dataset.settled = '1';
+  if (card.classList.contains('question-form')) { settleQuestionForm(card, answer); return; }
   card.querySelector('.question-other')?.remove();
   const status = card.querySelector('.question-status');
   for (const btn of card.querySelectorAll('.question-option')) {
@@ -6604,15 +7032,304 @@ function settleQuestionCard(id, answer, known) {
   else status.textContent = 'You chose: ' + (answer.label || '');
 }
 
-function addPendingCommandCard(id, command) {
+const QUESTION_SECRET_MASK = '••••••';
+const QUESTION_INPUT_TYPES = { text: 'text', path: 'text', url: 'url', number: 'number', email: 'email', secret: 'password' };
+const QUESTION_PLACEHOLDERS = {
+  text: 'Type your answer…', long: 'Type your answer…', path: 'e.g. src/app/config.json', url: 'https://…',
+  number: 'A number', email: 'name@example.com', secret: 'Shown to Navy only — masked in the chat',
+};
+
+// The form: each question is a choice (one or several) or a typed answer, with
+// the model's likely values one click away. Send waits until every question
+// that is not optional has something; Skip lets Navy decide for itself.
+function buildQuestionForm(card, id, title, questions, settled) {
+  card.classList.add('question-form');
+  card._questions = questions;
+  const items = document.createElement('div');
+  items.className = 'question-items';
+  card.appendChild(items);
+
+  const readers = [];   // per question: () => its answer ({} when blank)
+  const fields = [];    // the text fields, in order, for Enter to walk
+  const solo = questions.length === 1 && String(questions[0].question || '') === String(title || '');
+
+  const actions = document.createElement('div');
+  actions.className = 'question-actions';
+  const send = document.createElement('button');
+  send.type = 'button';
+  send.className = 'question-send';
+  send.textContent = questions.length > 1 ? 'Send answers' : 'Answer';
+  const skip = document.createElement('button');
+  skip.type = 'button';
+  skip.className = 'question-skip';
+  skip.textContent = 'Skip';
+  skip.title = 'Let Navy decide for itself';
+
+  const filled = (a) => Boolean(a && (a.label || (a.labels && a.labels.length) || String(a.text || '').trim()));
+  const ready = () => questions.every((q, i) => q.optional || filled(readers[i]()));
+  const refresh = () => {
+    send.disabled = !ready();
+    questions.forEach((q, i) => items.children[i]?.classList.toggle('answered', filled(readers[i]())));
+  };
+  const submit = () => {
+    if (card.dataset.settled || !ready()) return;
+    card.dataset.settled = '1';
+    const payload = { answers: readers.map(r => r()) };
+    vscode.postMessage({ type: 'answerQuestion', id, answer: payload });
+    settleQuestionCard(id, payload, card);
+  };
+
+  questions.forEach((q, index) => {
+    const item = document.createElement('div');
+    item.className = 'question-item';
+    if (!solo) {
+      const label = document.createElement('div');
+      label.className = 'question-item-label';
+      label.textContent = String(q.question || '');
+      if (q.optional) {
+        const opt = document.createElement('span');
+        opt.className = 'question-optional';
+        opt.textContent = 'optional';
+        label.appendChild(opt);
+      }
+      item.appendChild(label);
+    }
+
+    const hasChoices = Array.isArray(q.options) && q.options.length > 0;
+    const chosen = new Set();
+    let field = null;
+
+    if (hasChoices) {
+      const list = document.createElement('div');
+      list.className = 'question-options' + (q.multiple ? ' multiple' : '');
+      for (const option of q.options) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'question-option';
+        btn.dataset.label = option.label || '';
+        btn.setAttribute('aria-pressed', 'false');
+        const lab = document.createElement('span');
+        lab.className = 'question-label';
+        lab.textContent = option.label || '';
+        btn.appendChild(lab);
+        if (option.recommended) {
+          const tag = document.createElement('span');
+          tag.className = 'question-tag';
+          tag.textContent = 'Recommended';
+          btn.appendChild(tag);
+        }
+        if (option.detail) {
+          const detail = document.createElement('span');
+          detail.className = 'question-detail';
+          detail.textContent = option.detail;
+          btn.appendChild(detail);
+        }
+        btn.addEventListener('click', () => {
+          if (card.dataset.settled) return;
+          if (q.multiple) {
+            if (chosen.has(option.label)) chosen.delete(option.label); else chosen.add(option.label);
+          } else {
+            const was = chosen.has(option.label);
+            chosen.clear();
+            if (!was) chosen.add(option.label);
+            if (field && !was) field.value = '';
+          }
+          for (const b of list.querySelectorAll('.question-option')) {
+            const on = chosen.has(b.dataset.label);
+            b.classList.toggle('selected', on);
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
+          }
+          refresh();
+          // A lone single choice needs nothing else: answer on the click.
+          if (questions.length === 1 && !q.multiple && chosen.size) submit();
+        });
+        list.appendChild(btn);
+      }
+      item.appendChild(list);
+    }
+
+    // A typed answer: the input itself, or "something else" beside the choices.
+    const kind = (q.input && q.input.kind) || 'text';
+    {
+      const row = document.createElement('div');
+      row.className = 'question-other';
+      if (kind === 'long' && !hasChoices) {
+        field = document.createElement('textarea');
+        field.rows = 3;
+      } else {
+        field = document.createElement('input');
+        field.type = hasChoices ? 'text' : (QUESTION_INPUT_TYPES[kind] || 'text');
+      }
+      field.className = 'question-input';
+      field.dataset.kind = hasChoices ? 'other' : kind;
+      field.setAttribute('autocomplete', 'off');
+      field.spellcheck = !hasChoices && (kind === 'text' || kind === 'long');
+      field.placeholder = hasChoices
+        ? (q.multiple ? 'Anything else…' : 'Something else…')
+        : String((q.input && q.input.placeholder) || QUESTION_PLACEHOLDERS[kind] || '');
+      field.setAttribute('aria-label', String(q.question || title || 'Answer'));
+      field.addEventListener('input', () => {
+        // Typing "something else" for a single choice replaces the pick.
+        if (hasChoices && !q.multiple && field.value.trim() && chosen.size) {
+          chosen.clear();
+          for (const b of item.querySelectorAll('.question-option')) { b.classList.remove('selected'); b.setAttribute('aria-pressed', 'false'); }
+        }
+        refresh();
+      });
+      field.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        if (field.tagName === 'TEXTAREA' && !(e.ctrlKey || e.metaKey)) return;   // a new line
+        e.preventDefault();
+        if (ready()) { submit(); return; }
+        const next = fields.find((f, i) => i > fields.indexOf(field) && !f.value.trim()) || fields.find(f => !f.value.trim());
+        next?.focus();
+      });
+      row.appendChild(field);
+      if (kind === 'secret' && !hasChoices) {
+        const show = document.createElement('button');
+        show.type = 'button';
+        show.className = 'question-reveal';
+        show.textContent = 'Show';
+        show.addEventListener('click', () => {
+          const hidden = field.type === 'password';
+          field.type = hidden ? 'text' : 'password';
+          show.textContent = hidden ? 'Hide' : 'Show';
+        });
+        row.appendChild(show);
+      }
+      item.appendChild(row);
+      fields.push(field);
+
+      // The model's likely values, one click from filled in.
+      const suggestions = (!hasChoices && q.input && Array.isArray(q.input.suggestions)) ? q.input.suggestions : [];
+      if (suggestions.length) {
+        const chips = document.createElement('div');
+        chips.className = 'question-suggestions';
+        for (const s of suggestions) {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'question-suggestion';
+          chip.textContent = String(s);
+          chip.addEventListener('click', () => {
+            if (card.dataset.settled) return;
+            field.value = String(s);
+            refresh();
+            field.focus();
+          });
+          chips.appendChild(chip);
+        }
+        item.appendChild(chips);
+      }
+    }
+
+    readers[index] = () => {
+      const typed = field ? field.value.trim() : '';
+      if (hasChoices && q.multiple) {
+        const labels = q.options.map(o => o.label).filter(l => chosen.has(l));
+        if (typed) labels.push(typed);
+        return labels.length ? { labels } : {};
+      }
+      if (hasChoices && chosen.size) {
+        const label = [...chosen][0];
+        const option = q.options.find(o => o.label === label) || {};
+        return { label, detail: option.detail || '' };
+      }
+      return typed ? { text: typed } : {};
+    };
+    items.appendChild(item);
+  });
+
+  send.addEventListener('click', submit);
+  skip.addEventListener('click', () => {
+    if (card.dataset.settled) return;
+    card.dataset.settled = '1';
+    vscode.postMessage({ type: 'answerQuestion', id, answer: null });
+    settleQuestionCard(id, null, card);
+  });
+  actions.appendChild(send);
+  actions.appendChild(skip);
+  card.appendChild(actions);
+
+  const status = document.createElement('div');
+  status.className = 'question-status';
+  card.appendChild(status);
+
+  appendTurnCard(card);
+  refresh();
+  if (settled) settleQuestionCard(id, settled === 'cancelled' ? null : settled, card);
+  else {
+    userScrolledUp = false;
+    scrollToBottom();
+    (fields.find(f => f.dataset.kind !== 'other') || fields[0])?.focus();
+  }
+  return card;
+}
+
+// A settled form keeps the questions and what was answered - a secret only
+// ever as the mask, even in the moment before the extension confirms it.
+function settleQuestionForm(card, answer) {
+  const questions = card._questions || [];
+  card.querySelector('.question-items')?.remove();
+  card.querySelector('.question-actions')?.remove();
+  card.querySelector('.question-summary')?.remove();
+  const status = card.querySelector('.question-status');
+  if (!answer) {
+    if (status) status.textContent = 'No answer — Navy carried on with its own judgement.';
+    return;
+  }
+  if (!Array.isArray(answer.answers)) {
+    // Answered by typing in the composer instead.
+    if (status) status.textContent = 'You answered: ' + String(answer.text || answer.label || '');
+    return;
+  }
+  const summary = document.createElement('dl');
+  summary.className = 'question-summary';
+  questions.forEach((q, i) => {
+    const a = answer.answers[i] || {};
+    const dt = document.createElement('dt');
+    dt.textContent = String(q.question || '');
+    const dd = document.createElement('dd');
+    let value;
+    if (Array.isArray(a.labels) && a.labels.length) value = a.labels.join(', ');
+    else if (a.label) value = a.label;
+    else if (String(a.text || '').trim()) value = (q.input && q.input.kind === 'secret') ? QUESTION_SECRET_MASK : String(a.text).trim();
+    else { value = 'left blank'; dd.classList.add('blank'); }
+    dd.textContent = value;
+    if (questions.length > 1 || String(q.question || '') !== card.querySelector('.question-head')?.textContent) summary.appendChild(dt);
+    summary.appendChild(dd);
+  });
+  card.insertBefore(summary, status || null);
+  if (status) status.textContent = '';
+}
+
+// `opts.reason`/`opts.hosts`: a /goal scope check - something the goal is
+// about to do reaches outside this machine, so it asks even with commands
+// auto-approved. The card says why, and can allow those hosts for the goal.
+// What the user approves has to be what runs. Bidirectional overrides can
+// draw a command in a different order than the shell reads it, and zero-width
+// characters hide text entirely, so on an approval card each one is shown
+// as its code point instead of being obeyed.
+function revealInvisible(text) {
+  return String(text || '').replace(/[​-‏‪-‮⁠-⁤⁦-⁩﻿]/g,
+    (c) => '⟨U+' + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0') + '⟩');
+}
+
+function addPendingCommandCard(id, command, opts = {}) {
   const card = document.createElement('div');
-  card.className = 'command-card';
+  card.className = 'command-card' + (opts.reason ? ' scope-check' : '');
   card.dataset.commandId = id;
 
   const header = document.createElement('div');
   header.className = 'diff-header';
-  header.innerHTML = `<span class="diff-path">Run command</span><span class="command-status diff-status">Waiting for approval</span>`;
+  const title = opts.title ? String(opts.title) : (opts.reason ? 'Goal scope check' : 'Run command');
+  header.innerHTML = `<span class="diff-path">${escapeHtml(title)}</span><span class="command-status diff-status">Waiting for approval</span>`;
   card.appendChild(header);
+  if (opts.reason) {
+    const why = document.createElement('div');
+    why.className = 'scope-reason';
+    why.textContent = String(opts.reason);
+    card.appendChild(why);
+  }
 
   const actions = document.createElement('div');
   actions.className = 'command-actions diff-actions';
@@ -6635,13 +7352,30 @@ function addPendingCommandCard(id, command) {
     vscode.postMessage({ type: 'rejectCommand', id });
   });
   actions.appendChild(approve);
+  // Scope checks only: approve this one AND stop asking about these hosts for
+  // the rest of the goal - for a target you own, one click instead of many.
+  if (opts.reason && Array.isArray(opts.hosts) && opts.hosts.length) {
+    const allow = document.createElement('button');
+    allow.type = 'button';
+    allow.className = 'diff-approve scope-allow';
+    allow.textContent = 'Allow for this goal';
+    allow.title = 'Run it, and allow ' + opts.hosts.join(', ') + ' for the rest of this goal';
+    allow.addEventListener('click', () => {
+      approve.disabled = true;
+      reject.disabled = true;
+      allow.disabled = true;
+      vscode.postMessage({ type: 'approveCommand', id, allowHosts: true });
+    });
+    actions.appendChild(allow);
+    approve.innerHTML = icon('run') + ' Once';
+  }
   actions.appendChild(reject);
   card.appendChild(actions);
 
   const body = document.createElement('pre');
   body.className = 'tool-details';
   body.style.margin = '0';
-  body.textContent = command;
+  body.textContent = revealInvisible(command);
   card.appendChild(body);
 
   appendTurnCard(card);

@@ -32,7 +32,7 @@ const { HARD_TASKS } = require('./tasks-hard.js');
 
 // ── CLI ──────────────────────────────────────────────────────────────────────
 function parseArgs(argv) {
-  const out = { concurrency: 1, timeout: 180000, config: {} };
+  const out = { concurrency: 1, timeout: 180000, maxSteps: 30, config: {} };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--provider')      out.provider = argv[++i];
@@ -43,6 +43,7 @@ function parseArgs(argv) {
     else if (a === '--compare')  out.compare = argv[++i];
     else if (a === '--fail-on-regression') out.failOnRegression = true;
     else if (a === '--timeout')  out.timeout = parseInt(argv[++i], 10) * 1000;
+    else if (a === '--max-steps') out.maxSteps = Math.max(1, parseInt(argv[++i], 10) || 30);
     else if (a === '--host')     out.host = argv[++i];
     else if (a === '--keep')     out.keep = true;
     else if (a === '--trace')    out.trace = true;
@@ -77,6 +78,8 @@ Navy eval runner
                                                  used to pass and now doesn't (needs
                                                  --compare; for scheduled CI)
   npm run eval -- --timeout 240                  per-task timeout in seconds
+  npm run eval -- --max-steps 30                 model calls a turn may make before the
+                                                 harness stops it and scores what it did
   npm run eval -- --keep                         keep temp repos for inspection
   npm run eval -- --trace                        print each tool call, result and the reply
   npm run eval -- --config <key>=<value>         set any navy.* setting for the run (repeatable)
@@ -185,6 +188,11 @@ async function runTask(task, cfg, vscodeMock) {
     // repo untouched) instead of ERROR: an outage read as a model that
     // could do nothing.
     let turnErrors = [];
+    // Navy itself no longer stops a turn after a fixed number of steps, so the
+    // harness does: a model that loops is stopped here and its work scored -
+    // a FAIL, as it was when navy.maxToolIterations ended the turn. Left to the
+    // timeout, it became an ERROR, which is not counted, and pass rates rose.
+    let stepCapped = false;
     // Token accounting rides on the same tokenCount messages the cost gauge
     // uses — prompt tokens across a whole task is the direct measure of what a
     // config change (e.g. the reduced tool set) actually saves, where pass/fail
@@ -203,6 +211,11 @@ async function runTask(task, cfg, vscodeMock) {
         else if (m.type === 'toolResult') console.log(`        ← ${one(m.result)}`);
         else if (m.type === 'pendingQuestion') console.log(`      ? ask_user: ${one(m.question)}`);
         else if (m.type === 'systemNotice' || m.type === 'error') console.log(`      ! ${m.type}: ${one(m.text || m.message)}`);
+      }
+      if (m.type === 'stepProgress' && Number(m.step) > cfg.maxSteps && !stepCapped) {
+        stepCapped = true;
+        if (cfg.trace) console.log(`      ! step limit: stopped after ${cfg.maxSteps} model calls`);
+        provider.abortController?.abort();
       }
       if (m.type === 'chunk' && m.text) chunks.push(m.text);
       else if (m.type === 'error') turnErrors.push(String(m.message || m.text || 'error'));
@@ -227,7 +240,6 @@ async function runTask(task, cfg, vscodeMock) {
       provider: cfg.provider,
       model: cfg.model,
       host: cfg.host,
-      maxToolIterations: 30,
       inlineCompletions: false,
       embeddingModel: cfg.embeddingModel || '',
       apiBase: '',
@@ -272,6 +284,7 @@ async function runTask(task, cfg, vscodeMock) {
       vscodeMock.ctrl.nextInfo = turn.rejectWrites ? 'Reject' : undefined;
       chunks = [];
       turnErrors = [];
+      stepCapped = false;
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; provider.abortController?.abort(); }, cfg.timeout);
       let turnError = null;
@@ -310,7 +323,7 @@ async function runTask(task, cfg, vscodeMock) {
     return {
       id: task.id, category: task.category,
       status: verdict.pass ? 'PASS' : 'FAIL',
-      reason: verdict.reason,
+      reason: verdict.reason + (stepCapped && !verdict.pass ? ` (stopped at the ${cfg.maxSteps}-step limit)` : ''),
       ms: Date.now() - started,
       tokens,
     };
@@ -427,6 +440,7 @@ async function main() {
     model: args.model || '',
     host: args.host || 'http://localhost:11434',
     timeout: args.timeout,
+    maxSteps: args.maxSteps || 30,
     keep: args.keep,
     trace: args.trace,
     config: args.config || {},

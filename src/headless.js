@@ -29,6 +29,8 @@ const KEY_ENV = {
   gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'], xai: ['XAI_API_KEY'], zai: ['ZAI_API_KEY'],
   groq: ['GROQ_API_KEY'], openrouter: ['OPENROUTER_API_KEY'], moonshot: ['MOONSHOT_API_KEY'],
   qwen: ['DASHSCOPE_API_KEY', 'QWEN_API_KEY'], minimax: ['MINIMAX_API_KEY'], mimo: ['MIMO_API_KEY'],
+  deepinfra: ['DEEPINFRA_API_KEY', 'DEEPINFRA_TOKEN'], opencode: ['OPENCODE_API_KEY'],
+  'opencode-go': ['OPENCODE_GO_API_KEY', 'OPENCODE_API_KEY'],
   ollama: ['OLLAMA_API_KEY'], lmstudio: [], custom: [],
 };
 
@@ -65,7 +67,7 @@ function parseUri(s) {
 }
 
 // The `vscode` module, as far as Navy uses it, for a process with no editor.
-function createVscodeShim({ root, settings = {}, log = () => {} }) {
+function createVscodeShim({ root, settings = {}, log = () => {}, trusted = true }) {
   const defaults = {};
   for (const [key, spec] of Object.entries(PACKAGE.contributes?.configuration?.properties || {})) {
     if (key.startsWith('navy.') && 'default' in spec) defaults[key.slice(5)] = spec.default;
@@ -145,8 +147,12 @@ function createVscodeShim({ root, settings = {}, log = () => {} }) {
     workspace: {
       workspaceFolders: folders,
       name: path.basename(root),
-      // The person running `navy` pointed it at this folder on purpose.
-      isTrusted: true,
+      // The person running `navy` pointed it at this folder on purpose - unless
+      // they said with --untrusted that its contents are someone else's (a pull
+      // request from a fork, say). Then it gets VS Code's Restricted Mode: no
+      // git, commands, browser, MCP or toolchains, and its rule files and
+      // skills are read as files, not obeyed.
+      isTrusted: trusted !== false,
       textDocuments: [],
       getConfiguration: (section) => (!section || section === 'navy' ? config : noConfig),
       fs: {
@@ -270,7 +276,7 @@ function describeCall(tool, args = {}) {
 // Stands in for the panel: prints progress, and answers every approval the
 // way a read-only run must. An approval is registered a moment after the
 // message announcing it, so the answer waits until there is something to answer.
-function createHeadlessView(provider, { note, allowCommands }) {
+function createHeadlessView(provider, { note, allowCommands, allowFetch }) {
   const state = { error: '', refusedCommands: [], refusedEdits: [], calls: 0 };
   const answerWhenAsked = (pending, id, answer) => {
     let tries = 0;
@@ -287,10 +293,16 @@ function createHeadlessView(provider, { note, allowCommands }) {
         state.calls++;
         note('  → ' + describeCall(m.tool, m.args));
       } else if (m.type === 'pendingCommand') {
-        const ok = Boolean(allowCommands) || m.kind === 'browser-launch';
+        // Launching the playthrough browser is what a playthrough is FOR, so it
+        // is not a command here. Reading a web page is not allowed by default:
+        // its address reaches that server, and in CI the text steering the
+        // model may come from a pull request (--allow-fetch allows it).
+        const ok = Boolean(allowCommands) || m.kind === 'browser-launch' || (m.kind === 'fetch-url' && Boolean(allowFetch));
         if (!ok) {
           state.refusedCommands.push(m.command);
-          note(`  ✗ refused to run "${m.command}" — pass --allow-commands to allow commands`);
+          note(m.kind === 'fetch-url'
+            ? `  ✗ refused "${m.command}" — pass --allow-fetch to let Navy read web pages`
+            : `  ✗ refused to run "${m.command}" — pass --allow-commands to allow commands`);
         }
         answerWhenAsked(() => provider.pendingCommandApprovals, m.id, () => provider.resolveCommandApproval(m.id, ok));
       } else if (m.type === 'pendingDiff') {
@@ -313,9 +325,9 @@ function createHeadlessView(provider, { note, allowCommands }) {
 
 // Everything a headless command needs, started: the shim installed, the
 // extension loaded, a provider bound to the project, and the stand-in panel.
-function startHeadless({ root, settings = {}, env = process.env, note = () => {}, verbose = false, allowCommands = false }) {
+function startHeadless({ root, settings = {}, env = process.env, note = () => {}, verbose = false, allowCommands = false, allowFetch = false, trusted = true }) {
   const log = verbose ? (m) => note('  · ' + m) : () => {};
-  const vscode = createVscodeShim({ root, settings, log });
+  const vscode = createVscodeShim({ root, settings, log, trusted });
   const uninstall = installVscode(vscode);
   const { NavyCoderViewProvider } = require('./extension.js');
   const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'navy-cli-'));
@@ -334,7 +346,7 @@ function startHeadless({ root, settings = {}, env = process.env, note = () => {}
   provider.applyCode = async () => {};
   // A headless run is not one of your chats: nothing is saved to .navy/chats.
   provider.saveProjectSession = async () => {};
-  const view = createHeadlessView(provider, { note, allowCommands });
+  const view = createHeadlessView(provider, { note, allowCommands, allowFetch });
   provider.view = view;
 
   return {

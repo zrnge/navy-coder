@@ -19,6 +19,13 @@ Usage:
 Common options:
   --path DIR          The project folder (default: the current directory)
   --report FILE       Also write the report to FILE, as Markdown
+  --untrusted         The project is someone else's, e.g. a pull request from a fork:
+                      run as VS Code's Restricted Mode does. No git, commands, browser,
+                      MCP or toolchains, and its AGENTS.md, rule files and skills are
+                      read as files, not obeyed. Also NAVY_UNTRUSTED=1. Use it on every
+                      pull request you did not write.
+  --allow-fetch       Let the model read web pages (off by default: a page's address
+                      reaches that server, so text in the project could leak through it)
   --verbose           Show Navy's own log lines
   --help, --version
 
@@ -45,7 +52,7 @@ playthrough:
   --timeout MINUTES   Stop a run that takes longer than this (default: 20)
 
 Model options (playthrough, --triage, --deep):
-  --provider NAME     ollama (default), anthropic, openai, gemini, deepseek, openrouter, ...
+  --provider NAME     ollama (default), anthropic, openai, gemini, deepseek, openrouter, deepinfra, opencode, ...
   --model NAME        The model to use
   --host URL          An Ollama or LM Studio server (default: http://localhost:11434)
   --api-base URL      Override the provider's API URL
@@ -61,7 +68,7 @@ A headless run is read-only: Navy never changes a file.`;
 const BOOL = 'bool';
 const VALUE = 'value';
 const FLAGS = {
-  common: { path: VALUE, report: VALUE, verbose: BOOL, help: BOOL, version: BOOL },
+  common: { path: VALUE, report: VALUE, verbose: BOOL, help: BOOL, version: BOOL, untrusted: BOOL, 'allow-fetch': BOOL },
   model: { provider: VALUE, model: VALUE, host: VALUE, 'api-base': VALUE, 'ollama-mode': VALUE, thinking: VALUE },
   audit: { 'fail-on': VALUE, json: BOOL, triage: BOOL, deep: BOOL, exclude: VALUE },
   playthrough: {
@@ -315,8 +322,22 @@ async function main(argv, { env = process.env, stdout = process.stdout, stderr =
     });
     if (args.flags.chrome) settings.chromePath = path.resolve(args.flags.chrome);
 
+    const untrusted = Boolean(args.flags.untrusted) || /^(1|true|yes)$/i.test(String(env.NAVY_UNTRUSTED || ''));
+    if (untrusted && args.command === 'playthrough') {
+      throw new UsageError('playthrough drives a browser, which an --untrusted run does not launch. Run it on code you trust, or use "navy audit --untrusted".');
+    }
+    if (untrusted && args.flags['allow-commands']) throw new UsageError('--untrusted and --allow-commands do not go together');
+    // A pull request's files are written by whoever opened it, and an audit
+    // with --deep or --triage hands them to a model that obeys AGENTS.md.
+    if (!untrusted && /^pull_request/.test(String(env.GITHUB_EVENT_NAME || ''))) {
+      io.note('navy: this looks like a pull request run. If the pull request may come from someone else, pass --untrusted so its files cannot steer Navy.');
+    }
+
     const { startHeadless } = require('./headless.js');
-    session = startHeadless({ root, settings, env, note: io.note, verbose: Boolean(args.flags.verbose), allowCommands: Boolean(args.flags['allow-commands']) });
+    session = startHeadless({
+      root, settings, env, note: io.note, verbose: Boolean(args.flags.verbose),
+      allowCommands: Boolean(args.flags['allow-commands']), allowFetch: Boolean(args.flags['allow-fetch']), trusted: !untrusted,
+    });
     return args.command === 'audit'
       ? await runAudit(session, args, io, settings)
       : await runPlaythrough(session, args, io, settings);

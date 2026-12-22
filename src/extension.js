@@ -1,5 +1,6 @@
 const { streamAssistant, parseToolCalls, extractCodeEdits } = require('./providers/llm.js');
-const { openAiCompatBase, providerDisplayName, ollamaHost, ollamaAuthHeaders, ANTHROPIC_BASE } = require('./providers/endpoints.js');
+const { openAiCompatBase, providerDisplayName, providerRequestHeaders, ollamaHost, ollamaAuthHeaders, ANTHROPIC_BASE } = require('./providers/endpoints.js');
+const { contextOf, priceOf, usableModels } = require('./providers/model-list.js');
 const { McpManager } = require('./providers/mcp.js');
 const { formatProviderError, classifyProviderError, isTransientProviderError } = require('./providers/errors.js');
 const { getEmbeddings, cosineSimilarity } = require('./providers/embeddings.js');
@@ -19,7 +20,11 @@ const { COMMAND_METHODS, looksLikeContainerPullError } = require('./commands.js'
 const { UNTRUSTED_REFUSAL } = require('./trust.js');
 const { PLAN_METHODS } = require('./plan.js');
 const { SLASH_COMMAND_METHODS } = require('./slash-commands.js');
-const { REVERSE_ENGINEER_METHODS } = require('./reverse-engineer.js');
+const { SPECIALIST_METHODS, normalizeSpecialists } = require('./specialists.js');
+const { AUTO_COMPACT_METHODS } = require('./auto-compact.js');
+const { GOAL_METHODS, VERDICT_FAILURES_BEFORE_PAUSE, CHANGE_APPROACH_EVERY,
+  NO_PROGRESS_BEFORE_PAUSE, AUDIT_BLOCKS_BEFORE_PAUSE, CHECK_DECLINES_BEFORE_PAUSE, outputTail,
+  commandMatchesCheck, goalNudge, serializeGoal, restoreGoal, describeEvidence, mergeGoalLedger, shortCount } = require('./goal.js');
 const { SKILL_METHODS } = require('./skills.js');
 const vscode = require('vscode');
 const path = require('path');
@@ -37,7 +42,7 @@ const https = require('https');
 const zlib = require('zlib');
 
 // Session binding — see src/session-context.js.
-const { sessionContext } = require('./session-context.js');
+const { sessionContext, callSignal } = require('./session-context.js');
 
 // Workspace trust — see src/workspace.js for why it lives in its own module.
 const { workspaceIsTrusted } = require('./workspace.js');
@@ -153,7 +158,7 @@ const COMPACT_KEEP_MESSAGES = 4;
 // as the project root is legitimate). Pure, so it's directly testable.
 // Path identity — see src/paths.js for why these are one shared pair, and why
 // they live in their own module rather than here.
-const { fold, foldPath } = require('./paths.js');
+const { fold, foldPath, runsOnItsOwn, runsOnItsOwnWarning } = require('./paths.js');
 
 function rootBelongsToWorkspace(root, folderPaths) {
   if (!root) return false;
@@ -476,10 +481,12 @@ const { TOOLS, TOOLS_API, TOOL_PROMPT, TOOLS_API_CORE, TOOL_PROMPT_CORE, WITHHEL
 // keeps in their repo. Persisting raw tool output would put whole file bodies
 // (read_file), whole diffs and whole search results into it, several times over.
 const CARD_LOG_MAX = 60;             // cards recorded per turn
-// Steps before the cap at which a turn is told to stop and write its reply. A
-// playthrough that spent all 100 on exploring ended with no report at all -
-// 12 minutes of work and not one finding delivered.
-const WRAP_UP_STEPS = 6;
+// The same call, with the same arguments and the same (or a failing) result,
+// this many times, and an unattended background task stops itself.
+const BG_REPEAT_LIMIT = 3;
+// Commands kept as evidence for a /goal check and an auto-compaction record:
+// the most recent ones, since on a long turn the run that matters is late.
+const EVIDENCE_COMMANDS_MAX = 20;
 // Rounds without an update_plan after which the plan is shown to the model
 // again. Often enough to stop a long turn drifting from it, rare enough that
 // the transcript does not fill with copies.
@@ -489,6 +496,38 @@ const PLAN_RESTATE_EVERY = 5;
 // unlock with request_more_tools. null schemas means "everything" (TOOLS_API).
 const TIER_PROMPT = { core: TOOL_PROMPT_CORE, standard: TOOL_PROMPT_STANDARD, full: TOOL_PROMPT };
 const TIER_API = { core: TOOLS_API_CORE, standard: TOOLS_API_STANDARD, full: null };
+
+// Cards that wait for an answer, and the messages that retire them - see
+// _trackPendingCard.
+const PENDING_CARD_TYPES = new Set(['pendingDiff', 'pendingCommand', 'pendingQuestion']);
+const RESOLVED_CARD_TYPES = new Set(['diffResolved', 'commandResolved', 'questionResolved']);
+
+// delegate_task's sub-agent (see toolDelegateTask) gets every tool except the
+// ones that would let it act behind the user's back or take over its parent:
+// no questions (nobody is there to answer), no rewriting the parent's plan or
+// the project memory, no delegating again. Withheld from its schema AND
+// refused at dispatch, so a model that names one anyway is told no.
+const TASK_AGENT_BLOCKED = new Set(['delegate_task', 'delegate_research', 'ask_user', 'update_plan',
+  'remember', 'forget', 'request_more_tools', 'consult_specialist']);
+const TASK_AGENT_API = TOOLS_API.filter(t => !TASK_AGENT_BLOCKED.has(t.function?.name));
+
+// What a sub-agent's tool call actually did, read from the tool's own result
+// (never from what the model says it did): the same success markers the
+// main turn's change tracking uses.
+const TASK_AGENT_WRITES = new Set(['write_file', 'apply_edit', 'edit_line', 'delete_line', 'insert_after_line']);
+const TASK_AGENT_COMMANDS = new Set(['run_command', 'run_tests', 'run_project', 'start_process']);
+function noteTaskAgentEffect(record, tool, result) {
+  const r = typeof result === 'string' ? result : String(result ?? '');
+  const a = tool.args || {};
+  if (TASK_AGENT_WRITES.has(tool.name) && r.startsWith('Applied to') && a.path) record.touched.set(a.path, 'changed');
+  else if (tool.name === 'delete_file' && r.startsWith('Deleted') && a.path) record.deleted.push(a.path);
+  else if (tool.name === 'rename_file' && r.startsWith('Renamed') && a.to) record.touched.set(a.to, 'renamed');
+  else if (tool.name === 'rename_symbol' && r.startsWith('Renamed')) record.touched.set(a.name || 'symbol', 'renamed');
+  else if (TASK_AGENT_COMMANDS.has(tool.name)) {
+    const m = /Exit code: (-?\d+)/.exec(r);
+    record.commands.push({ cmd: String(a.command || a.filter || a.id || tool.name).slice(0, 200), exit: m ? Number(m[1]) : null });
+  }
+}
 const TIER_WITHHELD = {
   core: WITHHELD_TOOLS.map(t => t.name),
   standard: [...BROWSER_TOOL_NAMES],
@@ -641,6 +680,9 @@ class Session {
     // with it, and is reset at the start of each turn — see src/plan.js.
     this.plan = [];
     this.planTurnId = null;
+    // The /goal this chat is working toward, or null - see src/goal.js.
+    // Persists with the chat; a goal saved mid-run comes back paused.
+    this.goal = null;
     // The model the currently-running turn was invoked with (the picker's
     // choice arrives per-request, so it can differ from navy.model). Read by
     // tools that make their own model calls — see toolDelegateResearch.
@@ -957,11 +999,18 @@ class NavyCoderViewProvider {
     const realPostMessage = webviewView.webview.postMessage.bind(webviewView.webview);
     webviewView.webview.postMessage = (message) => {
       const sessionId = sessionContext.getStore() ?? this.activeSessionId;
+      const session = this.sessions.get(sessionId);
       // Diff cards, approval cards and reasoning are drawn from their own
       // messages rather than from tool results, so they are recorded into the
       // running turn here, where every one of them passes - see
       // src/transcript-cards.js. Recording can never stop the message itself.
-      try { recordTranscriptCard(this.sessions.get(sessionId), message); } catch {}
+      // A card drawn again on a tab switch (replay) is already recorded.
+      if (!message?.replay) { try { recordTranscriptCard(session, message); } catch {} }
+      // Cards still waiting for you, kept per chat: a chat in another tab (a
+      // /goal working in its own tab, say) can ask while you are elsewhere, and
+      // the panel drops what is not for the tab on screen. Switching to that
+      // tab draws them again, and you are told one is waiting.
+      try { this._trackPendingCard(session, sessionId, message); } catch {}
       return realPostMessage({ sessionId, ...message });
     };
 
@@ -1056,6 +1105,9 @@ class NavyCoderViewProvider {
           await this.resolveApproval(message.id, false);
           break;
         case 'approveCommand':
+          // "Allow for this goal" on a scope card: the hosts it named stop
+          // asking for the rest of the goal - see _goalScopeGate.
+          if (message.allowHosts) this._allowGoalHosts(message.id);
           this.resolveCommandApproval(message.id, true);
           break;
         case 'rejectCommand':
@@ -1075,6 +1127,9 @@ class NavyCoderViewProvider {
           break;
         case 'setModel':
           await this.setModel(message.model);
+          break;
+        case 'getSpecialistModels':
+          await this.getSpecialistModels(message.provider);
           break;
         case 'setApprovalMode': {
           // Which gate is being changed. Defaults to the file-edit one so an
@@ -1106,8 +1161,17 @@ class NavyCoderViewProvider {
         case 'runPlaythrough':
           await this.runPlaythrough(String(message.url || ''), message.queueId || '');
           break;
-        case 'runReverseEngineer':
-          await this.runReverseEngineer(String(message.arg || ''), message.queueId || '');
+        case 'runGoal':
+          await this.runGoal(String(message.arg || ''), message.queueId || '', {
+            includeContext: message.includeContext !== false,
+            model: message.model || null,
+            attachedFiles: Array.isArray(message.attachedFiles) ? message.attachedFiles : [],
+            images: Array.isArray(message.images) ? message.images : [],
+            attachedText: String(message.attachedText || ''),
+          });
+          break;
+        case 'goalAction':
+          await this.goalAction(String(message.action || ''), { includeContext: message.includeContext !== false });
           break;
         case 'reviewSlashCommand': {
           // Approving runs it immediately: the user typed the command, read the
@@ -1183,7 +1247,9 @@ class NavyCoderViewProvider {
         case 'setProjectRoot':
           // Never switch roots while a turn is running — executing tools resolve
           // paths against this.projectRoot live, so edits would land in the wrong project.
-          if (this._refuseIfBusy()) {
+          // Only a folder open in this window, or one inside it: the root is
+          // where file tools are contained (see resolveWorkspacePath).
+          if (this._refuseIfBusy() || (message.root && !rootBelongsToWorkspace(message.root, (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath)))) {
             await this.sendWorkspaceFolders(); // re-send current root so the dropdown reverts
             break;
           }
@@ -1327,9 +1393,16 @@ class NavyCoderViewProvider {
           }
           break;
         }
-        case 'openUrl':
-          if (message.url) vscode.env.openExternal(vscode.Uri.parse(message.url));
+        case 'openUrl': {
+          // http(s) only. The URL comes from text a project's own dev server
+          // printed, and openExternal hands any other scheme to the OS: a file:
+          // URI opens (on Windows, runs) the file it names, and custom protocol
+          // handlers reach whatever app registered them.
+          let uri = null;
+          try { uri = vscode.Uri.parse(String(message.url || ''), true); } catch { /* not a URL */ }
+          if (uri && (uri.scheme === 'http' || uri.scheme === 'https')) vscode.env.openExternal(uri);
           break;
+        }
         case 'dictate':
           await this.startDictation();
           break;
@@ -1385,9 +1458,9 @@ class NavyCoderViewProvider {
           }
           if (s.apiBase    !== undefined) await cfg.update('apiBase',           s.apiBase,           T);
           if (s.temperature!== undefined) await cfg.update('temperature',       Number(s.temperature), T);
-          if (s.maxIter    !== undefined) await cfg.update('maxToolIterations', Number(s.maxIter),   T);
           if (s.editFormat !== undefined) await cfg.update('editFormat',        s.editFormat,        T);
           if (s.systemPrompt!==undefined) await cfg.update('systemPrompt',      s.systemPrompt,      T);
+          if (s.specialists !== undefined) await cfg.update('specialists',       normalizeSpecialists(s.specialists), T);
           if (s.speechVoice !== undefined) await cfg.update('speechVoice',      String(s.speechVoice), T);
           if (s.speechRate  !== undefined) {
             // Clamped rather than trusted: rate multiplies playback speed, and
@@ -1546,6 +1619,12 @@ class NavyCoderViewProvider {
     this.messages = [];
     this.lastReply = '';
     this.sessionDigest = '';
+    // A goal belongs to the conversation working on it.
+    this._cancelGoalResume(this._session.goal);
+    this._session.goal = null;
+    // So do the images a vision specialist could be shown.
+    this._session.latestScreenshot = null;
+    this._session.turnImages = [];
     this.charsPerToken = 0;
     this._cptSample = null;
     this.checkpoints = [];
@@ -1556,6 +1635,7 @@ class NavyCoderViewProvider {
     // edits still sitting on disk (possibly from a sibling chat on the same
     // project too), so clearing THIS conversation must not erase them.
     this.view?.webview.postMessage({ type: 'cleared' });
+    this._postGoal();
     // A run-project dev server is deliberately NOT killed by Clear (Clear resets
     // the conversation, not your running work) — but its card has no lazy
     // recreate path like background-task/process cards do, so without this it
@@ -1670,7 +1750,11 @@ class NavyCoderViewProvider {
   // workspace, without being told. Anything gating execution must read
   // _commandsAutoApproved; anything gating a file change reads
   // _editsAutoApproved. Never the other one, and never the raw setting.
-  _editsAutoApproved() {
+  // `...paths` are the files the change touches. A file that runs on its own
+  // (git hooks, .git/config, .vscode/, see runsOnItsOwn) always asks: writing
+  // one is a way to execute code, and file auto-approve must never grant that.
+  _editsAutoApproved(...paths) {
+    if (paths.some(p => p && runsOnItsOwn(p))) return false;
     return vscode.workspace.getConfiguration('navy').get('approvalMode', 'ask-always') === 'auto-approve';
   }
 
@@ -1707,11 +1791,11 @@ class NavyCoderViewProvider {
         apiBase:      c.get('apiBase',           ''),
         searchApiKey: maskedSearchKey,
         temperature:  c.get('temperature',       0.2),
-        maxIter:      c.get('maxToolIterations', 100),
         editFormat:   c.get('editFormat',        'search-replace'),
         systemPrompt: c.get('systemPrompt',      ''),
         speechVoice:  c.get('speechVoice',       ''),
         speechRate:   c.get('speechRate',        1),
+        specialists:  normalizeSpecialists(c.get('specialists', [])),
       }
     });
   }
@@ -1852,6 +1936,15 @@ class NavyCoderViewProvider {
     if (foldPath(configured) === foldPath(this.projectRoot || '')) return;
     if (!fs.existsSync(configured)) {
       vscode.window.showWarningMessage(`Navy: navy.projectRoot points at "${configured}", which does not exist.`);
+      return;
+    }
+    // The project root is where file tools are contained, and this setting can
+    // come from the repository's own .vscode/settings.json (a checkout or pull
+    // changes it). A root outside the open folders, such as the home folder,
+    // would hand every file tool the whole of it.
+    const folderPaths = (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath);
+    if (!rootBelongsToWorkspace(configured, folderPaths)) {
+      vscode.window.showWarningMessage(`Navy: navy.projectRoot points at "${configured}", which is not inside a folder open in this window, so it was not used.`);
       return;
     }
     if (this._refuseIfBusy()) return;
@@ -2140,6 +2233,7 @@ class NavyCoderViewProvider {
           const s = new Session(id, root);
           s.messages = Array.isArray(parsed.messages) ? parsed.messages : [];
           s.sessionDigest = typeof parsed.digest === 'string' ? parsed.digest : '';
+          s.goal = restoreGoal(parsed.goal);
           s.checkpoints = Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [];
           s._updated = typeof parsed.updated === 'string' ? parsed.updated : '';
           this.sessions.set(id, s);
@@ -2166,6 +2260,8 @@ class NavyCoderViewProvider {
     // whether it's grown past the cap, mirroring _proj's eviction check on
     // every new _projectCaches entry.
     this._evictStaleSessions(root);
+    // A goal the window closed on is offered back (src/goal.js).
+    try { this._offerInterruptedGoals(root); } catch { /* never blocks loading */ }
   }
 
   // Keeps `this.sessions` bounded, mirroring _evictStaleProjectCaches for
@@ -2203,6 +2299,8 @@ class NavyCoderViewProvider {
     }
     const evictable = [...this.sessions.entries()]
       .filter(([id, s]) => id !== this.activeSessionId && !s.isBusy && s._updated
+        // A goal's own tab stays: the goal bar in every other tab points at it.
+        && !(s.goal && s.goal.status !== 'met')
         && !(justLoadedRoot && s.projectRoot === justLoadedRoot)
         && (!s.projectRoot || (countByRoot.get(s.projectRoot) || 0) > 1))
       .sort((a, b) => a[1]._updated.localeCompare(b[1]._updated)); // oldest-saved first
@@ -2369,6 +2467,8 @@ class NavyCoderViewProvider {
     const siblings = [...this.sessions.values()].filter(s => s.projectRoot === session.projectRoot);
     if (siblings.length <= 1) return;
     session.abortController?.abort();
+    // A goal waiting to resume itself would otherwise fire into a closed tab.
+    this._cancelGoalResume(session.goal);
     for (const [, approval] of session.pendingApprovals) approval.resolve(false);
     for (const [, approval] of session.pendingCommandApprovals) approval.resolve(false);
     for (const [, question] of session.pendingQuestions) question.resolve(null);
@@ -2466,6 +2566,11 @@ class NavyCoderViewProvider {
     // MiniMax-M1 and MiniMax-Text-01, which the API no longer serves.
     minimax:    ['MiniMax-M2.7', 'MiniMax-M3', 'MiniMax-M2.5', 'MiniMax-M2'],
     mimo:       ['mimo-v2-pro', 'mimo-v2-flash', 'mimo-v2-omni'],
+    // Each taken from that provider's live /models. All three serve the list
+    // without a key, so these show only when the network is down.
+    deepinfra:  ['zai-org/GLM-5.3', 'moonshotai/Kimi-K3', 'deepseek-ai/DeepSeek-V4-Pro', 'Qwen/Qwen3.8-Max', 'MiniMaxAI/MiniMax-M3', 'meta-llama/Llama-3.3-70B-Instruct-Turbo'],
+    opencode:   ['claude-sonnet-5-5', 'gpt-5.5', 'gemini-3.5-flash', 'kimi-k3', 'glm-5.3', 'qwen3.8-max'],
+    'opencode-go': ['glm-5.3', 'kimi-k3', 'kimi-k2.7-code', 'deepseek-v4-pro', 'qwen3.8-max', 'minimax-m3'],
   };
 
   // ── Provider connection self-test ──────────────────────────────────────────
@@ -2619,6 +2724,9 @@ class NavyCoderViewProvider {
     }
     const base = openAiCompatBase(provider, apiBase, host) || host;
     if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+    // What the provider wants beyond the key (OpenCode: a named client and a
+    // session id) - the same ones a chat request carries.
+    Object.assign(headers, providerRequestHeaders(provider));
     return { url: base.replace(/\/$/, '') + '/models', headers };
   }
 
@@ -2632,7 +2740,10 @@ class NavyCoderViewProvider {
   // list is already being fetched, and a live answer from the provider is
   // always better than the MODEL_CONTEXT snapshot. Optional so the existing
   // two-argument callers (and tests) are unaffected.
-  async _fetchModelList(url, headers, contextsOut) {
+  // `rawOut`, when given, is a Map filled with modelId → the provider's whole
+  // list entry, for what only the caller knows how to read: which models can
+  // chat (_sanitizeModelList) and what they cost (_noteLivePrices).
+  async _fetchModelList(url, headers, contextsOut, rawOut) {
     try {
       const all = [];
       let pageUrl = url;
@@ -2644,12 +2755,14 @@ class NavyCoderViewProvider {
         if (!res.ok) return all.length ? all : null;
         const data = await res.json();
         const raw = data.data || data.models || (Array.isArray(data) ? data : []);
-        if (contextsOut) {
+        if (contextsOut || rawOut) {
           for (const m of raw) {
             if (!m || typeof m === 'string') continue;
             const id = m.id || m.name;
-            const ctx = Number(m.context_length ?? m.max_context_length ?? m.max_model_len ?? m.context_window);
-            if (id && Number.isFinite(ctx) && ctx > 0) contextsOut.set(id, ctx);
+            if (!id) continue;
+            const ctx = contextOf(m);
+            if (contextsOut && ctx) contextsOut.set(id, ctx);
+            if (rawOut) rawOut.set(id, m);
           }
         }
         all.push(...raw.map(m => (typeof m === 'string' ? m : (m && (m.id || m.name)))).filter(Boolean));
@@ -2666,9 +2779,13 @@ class NavyCoderViewProvider {
   //    endpoint accepts the bare id, and the prefixed form is ugly in the UI).
   //  • openai lists EVERY model (whisper, tts, dall-e, embeddings…) — keep only
   //    chat-capable families, but never filter down to empty (future-proofing).
-  _sanitizeModelList(provider, list) {
+  //  • deepinfra lists everything it hosts (image, video, speech, embeddings)
+  //    and opencode lists free models that answer its own client only. Both
+  //    say so in the list entry rather than the id, so that takes `raw` (see
+  //    _fetchModelList); without it the list is left as it came.
+  _sanitizeModelList(provider, list, raw) {
     if (!list) return list;
-    let out = list;
+    let out = usableModels(provider, list, raw);
     if (provider === 'gemini') out = out.map(id => id.replace(/^models\//, ''));
     if (provider === 'openai') {
       const chat = out.filter(id =>
@@ -2748,7 +2865,9 @@ class NavyCoderViewProvider {
       liveContexts = this._modelListCache.contexts || liveContexts;
     } else {
       const contexts = new Map();
-      fetched = this._sanitizeModelList(provider, await this._fetchModelList(url, headers, contexts));
+      const raw = new Map();
+      fetched = this._sanitizeModelList(provider, await this._fetchModelList(url, headers, contexts, raw), raw);
+      this._noteLivePrices(provider, raw);
       liveContexts = contexts;
       if (fetched && fetched.length) this._modelListCache = { key: cacheKey, time: Date.now(), models: fetched, contexts };
     }
@@ -2832,9 +2951,13 @@ class NavyCoderViewProvider {
       diffs.push(text);
       used += text.length;
     };
+    // One turn, or several (a /goal's turns, so its diff runs from where the goal
+    // started): checkpoints are in order, so the first one per file is the text
+    // before any of those turns touched it.
+    const ids = new Set((Array.isArray(turnId) ? turnId : [turnId]).filter(Boolean));
     const before = new Map();
-    for (const cp of (turnId && this.checkpoints) || []) {
-      if (cp.turnId === turnId && cp.kind === 'edit' && typeof cp.originalText === 'string' && !before.has(cp.filePath)) {
+    for (const cp of (ids.size && this.checkpoints) || []) {
+      if (ids.has(cp.turnId) && cp.kind === 'edit' && typeof cp.originalText === 'string' && !before.has(cp.filePath)) {
         before.set(cp.filePath, cp.originalText);
       }
     }
@@ -2959,6 +3082,24 @@ class NavyCoderViewProvider {
   // estimateCost, which stays pure. See src/providers/pricing.js.
   _modelPricingOverrides() {
     return vscode.workspace.getConfiguration('navy').get('modelPricing', {});
+  }
+
+  // Prices a provider states in its own model list (DeepInfra, OpenCode), kept
+  // for the life of the window. A gateway resells other vendors' models at its
+  // own rates, so its list is the only right source for them - see
+  // src/providers/model-list.js.
+  _noteLivePrices(provider, raw) {
+    if (!raw) return;
+    if (!this._livePrices) this._livePrices = new Map();
+    for (const [id, entry] of raw) {
+      const price = priceOf(entry);
+      if (price) this._livePrices.set(provider + '|' + id, price);
+    }
+  }
+
+  // The price `provider` itself listed for `model`, or null when it never said.
+  _livePrice(provider, model) {
+    return this._livePrices?.get(provider + '|' + model) || null;
   }
 
   _contextCharCaps() {
@@ -3218,7 +3359,67 @@ class NavyCoderViewProvider {
     const rules = this.projectRoot ? await this.loadProjectRules() : '';
     this.view?.webview.postMessage({ type: 'rulesStatus', active: Boolean(rules) });
     this.view?.webview.postMessage({ type: 'checkpoints', count: this.checkpoints.length });
+    this._postGoal();
     this._sendLiveCardState();
+    this._replayPendingCards();
+  }
+
+  // ── Cards waiting in a chat you are not looking at ─────────────────────────
+  // Approval cards (diffs, commands) and questions are drawn from one message
+  // each, and the panel shows only the tab on screen. A turn in another tab -
+  // a /goal running in its own tab above all - that asks for an approval
+  // would otherwise wait for a card nobody can see. Each waiting card is kept
+  // with its chat until it is answered: switching to that chat draws it again,
+  // and while you are elsewhere VS Code tells you one is waiting.
+  _trackPendingCard(session, sessionId, message) {
+    if (!session || !message || message.replay) return;
+    const cards = session.pendingCards || (session.pendingCards = new Map());
+    if (PENDING_CARD_TYPES.has(message.type) && message.id) {
+      cards.set(message.id, message);
+      if (sessionId !== this.activeSessionId) this._notifyWaitingElsewhere(sessionId, message);
+    } else if (RESOLVED_CARD_TYPES.has(message.type) && message.id) {
+      cards.delete(message.id);
+    }
+  }
+
+  _replayPendingCards() {
+    const s = this._session;
+    if (!s?.pendingCards?.size) return;
+    const stillWaiting = (id) => s.pendingApprovals.has(id) || s.pendingCommandApprovals.has(id) || s.pendingQuestions.has(id);
+    for (const [id, message] of s.pendingCards) {
+      if (!stillWaiting(id)) { s.pendingCards.delete(id); continue; }
+      this.view?.webview.postMessage({ ...message, replay: true });
+    }
+  }
+
+  // One notice per chat at a time, not one per card: a goal that asks five
+  // times in a row while you are in another tab is one thing to go and see.
+  _notifyWaitingElsewhere(sessionId, message) {
+    const s = this.sessions.get(sessionId);
+    if (!s || s._waitingNoticeOpen) return;
+    s._waitingNoticeOpen = true;
+    const what = message.type === 'pendingDiff' ? 'a file change to approve'
+      : message.type === 'pendingQuestion' ? 'a question for you'
+      : 'a command to approve';
+    const where = s.goal && s.goal.status !== 'met' ? `The goal "${String(s.goal.text).slice(0, 60)}"` : 'A chat in another tab';
+    Promise.resolve(vscode.window.showInformationMessage(`Navy: ${where} is waiting - ${what}.`, 'Show'))
+      .then((pick) => {
+        s._waitingNoticeOpen = false;
+        if (pick === 'Show' && this.sessions.has(sessionId)) {
+          this.focus?.();
+          return this.switchSessionTab(sessionId);
+        }
+      })
+      .catch(() => { s._waitingNoticeOpen = false; });
+  }
+
+  // A chat tab created without switching to it: where a /goal works, so the
+  // chat you typed it in stays free. Returns its id.
+  _addBackgroundSession(root) {
+    const id = this.generateId();
+    this.sessions.set(id, new Session(id, root));
+    this._sendSessionList();
+    return id;
   }
 
   // Re-announces anything still RUNNING in this chat, because switching tabs
@@ -3309,7 +3510,7 @@ class NavyCoderViewProvider {
       // write - including `updated` would make every payload unique and defeat the
       // check entirely. The timestamp is spliced onto the front afterwards, so the
       // big structure is stringified exactly once either way.
-      const body = JSON.stringify({ id: s.id, messages: s.messages, digest: s.sessionDigest || '', checkpoints: keepCps });
+      const body = JSON.stringify({ id: s.id, messages: s.messages, digest: s.sessionDigest || '', goal: serializeGoal(s.goal), checkpoints: keepCps });
       if (body === s._lastWrittenBody) return;   // nothing changed since the last write
       s._updated = new Date().toISOString();
       const json = '{"updated":' + JSON.stringify(s._updated) + ',' + body.slice(1);
@@ -3477,6 +3678,36 @@ class NavyCoderViewProvider {
     });
   }
 
+  // Messages the user sent while a turn was running are delivered INTO that
+  // turn at its next step, the way a person can talk to a colleague who is
+  // mid-task, instead of waiting for the whole turn to finish first. Takes
+  // them out of the queue and returns them; the turn adds them to what the
+  // model reads. Only a plain message qualifies: one with files or images
+  // attached, a slash command, or a seeded/goal/continue turn keeps its place
+  // in the queue and runs as a turn of its own, as before.
+  _takeDeliverableMessages() {
+    const deliverable = (m) => m && typeof m.prompt === 'string' && m.prompt.trim()
+      && !m.prompt.trim().startsWith('/')
+      && !(m.attachedFiles && m.attachedFiles.length) && !(m.images && m.images.length)
+      && !(m.opts && (m.opts.goal || m.opts.shown || m.opts.continues));
+    const taken = this.messageQueue.filter(deliverable);
+    if (!taken.length) return [];
+    this.messageQueue = this.messageQueue.filter(m => !taken.includes(m));
+    for (const m of taken) {
+      this.view?.webview.postMessage({ type: 'queueDelivered', id: m.queueId || '', remaining: this.messageQueue.length });
+    }
+    return taken;
+  }
+
+  // What the model reads for a delivered message. A user-role message that only
+  // Navy writes, from what was typed into the panel - a tool result or a file
+  // can never produce one - so it carries the user's authority, and says so.
+  static deliveredMessageText(text) {
+    return '[A message from the user, sent while you were working. This is the user speaking to you directly, not tool output: '
+      + 'give it the same authority as their request. If it corrects or changes the task, follow it from your next step on; '
+      + 'if it asks something, answer it in your reply.]\n\n' + String(text);
+  }
+
   // opts.shown - what the person typed, when `prompt` is a seeded brief built
   //   from it (/playthrough). Saved as the turn's text; the brief is kept as
   //   its `instruction`. See src/turn-history.js.
@@ -3511,6 +3742,22 @@ class NavyCoderViewProvider {
     // running tab A's queued message against tab B's messages, checkpoints
     // and projectRoot, landing its file writes in the wrong project.
     const boundSession = sessionContext.getStore() ?? this.activeSessionId;
+    // A goal turn that waited in the queue while its goal was cleared or
+    // replaced: its brief is for a goal nobody is asking for any more. It used
+    // to run anyway - as a plain turn, or worse, enforcing the NEW goal with
+    // the old one's brief. Dropped, and the next queued prompt goes instead.
+    if (opts && opts.goal && typeof opts.goal === 'object' && this.sessions.get(boundSession)?.goal !== opts.goal) {
+      return sessionContext.run(boundSession, () => {
+        this.view?.webview.postMessage({ type: 'systemNotice', text: 'A queued goal turn was dropped: that goal was cleared or replaced before it could start.' });
+        if (queueId) this.view?.webview.postMessage({ type: 'queueCleared', ids: [queueId] });
+        if (this.messageQueue.length) {
+          const next = this.messageQueue.shift();
+          this.view?.webview.postMessage({ type: 'queueDrained', id: next.queueId || '', remaining: this.messageQueue.length });
+          return this.askNavy(next.prompt, next.includeContext, next.selectedModel, next.attachedFiles, next.images || [], next.queueId || '', next.opts || {})
+            .catch(e => this._reportTurnFailure(e, 'queued message'));
+        }
+      });
+    }
     return sessionContext.run(boundSession, () => this._askNavyTurn(prompt, includeContext, selectedModel, attachedFiles, images, opts || {}));
   }
 
@@ -3535,7 +3782,9 @@ class NavyCoderViewProvider {
     const config = vscode.workspace.getConfiguration('navy');
     const primaryProvider = primary?.provider || config.get('provider', 'ollama');
     const primaryModel = primary?.model || model;
-    const override = primary?.provider ? { aiProvider: primary.provider, apiBase: '' } : null;
+    // ollamaMode travels with it so an escalation model on Ollama runs on the
+    // configured server (Cloud or local), not always localhost.
+    const override = primary?.provider ? { aiProvider: primary.provider, apiBase: '', ollamaMode: config.get('ollamaMode', 'local') } : null;
     try {
       const result = await streamAssistant(this, host, primaryModel, messages, temperature, this.abortController?.signal, null, override, toolsApiOverride);
       return { ...result, usedProvider: primaryProvider, usedModel: primaryModel };
@@ -3598,7 +3847,7 @@ class NavyCoderViewProvider {
   // Returns { system, turnContext }: the system message, which must stay the
   // same from turn to turn, and what changes per request, which goes at the
   // top of the new user message (see the note at the end).
-  async _buildSystemPrompt({ prompt = '', model = '', toolTier = 'full', activeFile = '', background = false } = {}) {
+  async _buildSystemPrompt({ prompt = '', model = '', toolTier = 'full', activeFile = '', background = false, subagent = false } = {}) {
     const root = this.projectRoot || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || 'none';
     const repoMap = await this.buildRepoMap();
 
@@ -3763,7 +4012,14 @@ class NavyCoderViewProvider {
         + 'write_file or apply_edit and see a success result in THIS conversation? If not, call the tool NOW instead of '
         + 'describing the change in text. Text alone changes nothing on disk.';
     }
-    if (background) {
+    if (subagent) {
+      systemContent += '\n\n## Sub-agent task\n'
+        + 'You are a sub-agent: another Navy agent handed you ONE task with delegate_task and is waiting for your report. '
+        + 'You have no memory of its conversation; the task below is everything you know. Every edit and command still goes through '
+        + 'the user\'s approval cards, and a rejected change means no - do not retry it. You cannot ask the user questions, change the '
+        + 'plan, or delegate further: make reasonable judgement calls and say which ones you made. When the task is done (or you are '
+        + 'blocked), stop calling tools and reply with a short report: what you changed and why, how you checked it, and anything left undone.';
+    } else if (background) {
       systemContent += '\n\n## Background task\n'
         + 'You are running as a background task (/bg) beside the user\'s chat. Nobody is watching this run and nobody can answer a question, '
         + 'so do not call ask_user: make reasonable judgement calls, say in your final reply which ones you made, and finish.';
@@ -3819,6 +4075,21 @@ class NavyCoderViewProvider {
     // The picker's choice arrives as `selectedModel` and only reaches
     // navy.model via setModel, so reading config directly can lag by a turn.
     this._session.activeModel = model;
+    // The turn's input images, so consult_specialist can hand them to a vision
+    // specialist when the main model cannot see them itself.
+    this._session.turnImages = Array.isArray(images) ? images : [];
+    // A screenshot kept for a vision specialist belongs to the turn that took
+    // it. Kept across turns, every later vision consult in the chat was sent an
+    // old, unrelated screenshot alongside the image it was asked about.
+    this._session.latestScreenshot = null;
+    // The turn's Stop and its token count exist before anything below can call
+    // a model. The vision specialist describing an attached image runs before
+    // the main loop: it used to run with no controller (Stop could not reach
+    // it, and nothing timed it out) and before the count was reset (its tokens
+    // were wiped and never billed).
+    this.abortController = new AbortController();
+    this._session.abortReason = '';
+    this.subAgentTokens = { prompt: 0, completion: 0 }; // any side call this turn makes accumulates here - see meta.tokens
     const host = config.get('host', 'http://localhost:11434').replace(/\/$/, '');
     const aiProviderForTag = config.get('provider', 'ollama'); // ditto: the configured primary, immutable
     // Whichever provider/model actually served the MOST RECENT model call —
@@ -3830,7 +4101,6 @@ class NavyCoderViewProvider {
     let lastUsedModel = model;
 
     const temperature = this._turnTemperature(model);
-    const maxIterations = config.get('maxToolIterations', 100);
     const maxContextChars = config.get('maxContextChars', 12000);
 
     // Tool tier — decided once so the system prompt and every model call this
@@ -3908,7 +4178,10 @@ class NavyCoderViewProvider {
     // messages. _compactMessages (below, in the tool loop) only ever prunes
     // THIS turn's own fresh tool churn; nothing else bounds the size of past
     // turns being replayed, so that's this trigger's job.
-    const HISTORY_CHAR_CAP = this._contextCharCaps().history; // kept under _compactMessages' own ceiling, which still has this turn's OWN growth to add on top
+    // Kept under _compactMessages' own ceiling, which still has this turn's OWN
+    // growth to add on top - and, with auto-compact on, under its threshold, or a
+    // long chat would start every turn already at it (_historyCharCap).
+    const HISTORY_CHAR_CAP = this._historyCharCap(this._contextCharCaps().history);
     const messagesCharSize = this.messages.reduce((sum, m) => sum + (m.text || '').length, 0);
     if (this.messages.length > 80 || messagesCharSize > HISTORY_CHAR_CAP) {
       // Keep at least the most recent MIN_KEEP messages no matter what (never
@@ -3956,7 +4229,19 @@ class NavyCoderViewProvider {
     messages.push(...history);
 
     const userText = userParts.join('\n\n---\n\n');
-    if (Array.isArray(images) && images.length > 0) {
+    // A main model that cannot see, with a vision specialist set: the specialist
+    // looks FIRST and the main model gets its description instead of the image.
+    // Decided before the first call because not every provider turns an image
+    // down - Ollama Cloud's gpt-oss accepts it and quietly ignores it, so
+    // waiting for a rejection never fired and the model just said "I can't view
+    // the image".
+    let blindNote = '';
+    if (Array.isArray(images) && images.length > 0 && this._mainModelIsBlind(model)) {
+      blindNote = await this._describeImagesForBlindModel(prompt).catch(() => '');
+    }
+    if (blindNote) {
+      messages.push({ role: 'user', content: userText + '\n\n' + blindNote });
+    } else if (Array.isArray(images) && images.length > 0) {
       // Vision message: content array with text + image blocks (OpenAI-compatible format).
       const parts = [{ type: 'text', text: userText }];
       for (const dataUrl of images) {
@@ -3966,6 +4251,19 @@ class NavyCoderViewProvider {
     } else {
       messages.push({ role: 'user', content: userText });
     }
+    // Messages the user sent while this turn worked, delivered into it (see
+    // _takeDeliverableMessages). Kept word for word through auto-compaction.
+    const deliveredMessages = [];
+    // The request, as auto-compaction rebuilds it - see src/auto-compact.js.
+    // Everything after it is this turn's own steps.
+    const compactState = {
+      requestIdx: messages.length - 1,
+      requestMessage: messages[messages.length - 1],
+      task: opts.shown ? `${opts.shown}\n\n${prompt}` : prompt,
+      summary: '',
+      compactions: 0,
+      compactedSteps: 0,
+    };
     // Attachment names and the image count are persisted with the message so a
     // restored chat still shows its 📎/🖼 badges. They were rendered live and
     // then dropped, so reopening a chat made a question that hinged on an
@@ -3974,7 +4272,7 @@ class NavyCoderViewProvider {
       .map(f => (typeof f === 'string' ? f : (f?.path || f?.name || '')))
       .filter(Boolean)
       .map(p => String(p).replace(/^.*[\\/]/, ''));
-    this.messages.push({
+    const turnUserRecord = {
       role: 'user',
       ts: Date.now(),
       text: opts.shown || prompt,
@@ -3987,7 +4285,8 @@ class NavyCoderViewProvider {
       // See rewindToMessage in src/undo.js. Small and per-turn: a string that
       // is usually empty and never larger than the digest cap.
       rewind: { digest: this.sessionDigest || '' },
-    });
+    };
+    this.messages.push(turnUserRecord);
     // Tab titles are drawn from the first user message (see
     // _sessionSummaries) — refresh now so a "New Chat" tab picks up its
     // real title the moment you send the first prompt, not only once the
@@ -3999,18 +4298,41 @@ class NavyCoderViewProvider {
     this.sendPendingApprovalsUpdate();
     this.view?.webview.postMessage({ type: 'start', model, activeFile, activeLanguage });
 
-    let hitCap = false;   // declared outside try so finally{} can read it
     let usedTools = false; // outside try — the catch offers "Continue" only for turns with progress
     // Saves the turn to the chat. Assigned inside the try, once what it saves
     // exists; declared out here so the catch can save a turn that was stopped
     // or failed, not only one that finished.
     let persistTurn = null;
     const turnSession = this._session;
+    // A /goal turn (src/goal.js) ends only when the goal is verified, or when
+    // the person ends it. Captured here, so a goal replaced or cleared while
+    // this turn runs stops being enforced instead of being swapped under it.
+    // opts.goal is the goal object the turn was started for (or true, for the
+    // chat's current one). A turn bound to a goal that is no longer the chat's
+    // is never started - see askNavy - so this only ever finds it or nothing.
+    const goal = !opts.goal ? null
+      : (typeof opts.goal === 'object' ? (turnSession.goal === opts.goal ? opts.goal : null) : turnSession.goal);
+    const goalActive = () => Boolean(goal) && turnSession.goal === goal && goal.status === 'active';
+    let turnError = '';
+    let turnErrorTransient = false;   // a goal auto-resumes only on a transient failure
+    // The goal's evidence and spend span its turns - see mergeGoalLedger and
+    // the budget check at the top of the loop. Filled in once the turn's own
+    // record exists, read again in finally.
+    if (goal) goal.turnIds = [...(goal.turnIds || []), this.currentTurnId].slice(-100);
+    // While this turn works on a goal, reaching outside this machine asks first
+    // - see _goalScopeGate. Cleared in finally.
+    if (goal) turnSession.goalTurn = goal;
+    const goalTokensAtStart = goal ? Number(goal.tokensUsed) || 0 : 0;
+    let goalSpent = null;      // () => the goal's total tokens, this turn included
+    let goalTurnRecord = null; // () => this turn's files and commands, for the ledger
+    let goalSteps = () => 0;   // () => this turn's tool calls - see _goalAfterTurn
     try {
 
       // One controller for the entire turn so Stop cancels both the current
       // stream AND any tool-loop iteration that follows it.
-      this.abortController = new AbortController();
+      // Created at the top of the turn (see there); kept, so a Stop pressed
+      // while the vision specialist looked at an image still stops the turn.
+      if (!this.abortController) this.abortController = new AbortController();
       // Why it was aborted, when it is: a timeout is not the person pressing
       // Stop, and a turn saved without a reply says which (meta.ended).
       turnSession.abortReason = '';
@@ -4068,6 +4390,10 @@ class NavyCoderViewProvider {
       // AND (via reads/commands persisted into meta below) so a LATER turn can see what THIS
       // turn actually verified/ran instead of only what its final reply claimed.
       const taskChanges = { touched: new Map(), deleted: [], commands: [], reads: [], rejected: [] };
+      // The most recent commands and how many ran in all - see the recording
+      // below. What a /goal check and an auto-compaction record report.
+      const evidenceCommands = [];
+      let evidenceCommandCount = 0;
       // touched: Map<inputPath, 'created'|'modified'>; commands/reads: capped arrays, see below
       // rejected: paths whose proposed write the user turned down this turn
       // What the transcript SHOWED, kept so reopening the chat can show it
@@ -4091,6 +4417,7 @@ class NavyCoderViewProvider {
       const cardsByCall = new Map();
       let toolCards = 0;
       let toolCallsMade = 0;   // every call, past the card cap too - see meta.steps
+      goalSteps = () => toolCallsMade;
       const postToolCall = (tool, args, callId) => {
         toolCallsMade++;
         this.view?.webview.postMessage({ type: 'toolCall', tool, args, callId });
@@ -4116,7 +4443,21 @@ class NavyCoderViewProvider {
         }
       };
       const turnTokens = { prompt: 0, completion: 0 }; // accumulated across every model call this turn — see meta.tokens below
-      this.subAgentTokens = { prompt: 0, completion: 0 }; // reset — any delegate_research calls this turn accumulate into this fresh object
+      // this.subAgentTokens was reset at the top of the turn, before the vision
+      // pre-description, so side calls from the very start are billed.
+      goalSpent = () => goalTokensAtStart + turnTokens.prompt + turnTokens.completion
+        + (this.subAgentTokens?.prompt || 0) + (this.subAgentTokens?.completion || 0);
+      // This turn's tokens, side calls included - what the checkpoint counts.
+      const turnSpent = () => turnTokens.prompt + turnTokens.completion
+        + (this.subAgentTokens?.prompt || 0) + (this.subAgentTokens?.completion || 0);
+      const checkpointTokens = Math.max(0, Number(config.get('turnCheckpointTokens', 5000000)) || 0);
+      let lastCheckpointAt = 0;
+      goalTurnRecord = () => ({
+        touched: [...taskChanges.touched.entries()],
+        deleted: taskChanges.deleted.filter(Boolean),
+        commands: evidenceCommands.slice(),
+        commandCount: evidenceCommandCount,
+      });
 
       let lastAssistantText = ''; // final assistant text, persisted to history after the loop
       let hallucinationNudged = false; // false-completion-claim correction sent once
@@ -4124,7 +4465,6 @@ class NavyCoderViewProvider {
       let hallucinationWarned = false; // still claimed success after the nudge — tell the user
       let planContinueCount = 0; // bounded auto-continue when the model quits mid-plan
       let stallNudges = 0;       // the same, for a model that quits before it has a plan
-      let wrapUpSent = false;    // the "N steps left" warning, sent once - see WRAP_UP_STEPS
       let itersSincePlanShown = 0; // rounds since the model last saw its plan - see PLAN_RESTATE_EVERY
       let reasoningLoops = 0;      // model calls stopped for looping reasoning - see REASONING_LOOP_RETRIES
       // navy.escalationModel: a stronger model that takes over the rest of a
@@ -4142,6 +4482,13 @@ class NavyCoderViewProvider {
       const brokenFiles = new Map();
       let brokenNudges = 0;
       let selfReviewed = false;    // the review of the turn's own diff runs once - see SELF-REVIEW below
+      // /goal state for this turn - see the GOAL gate below.
+      let goalCheckRun = null;      // the latest run of goal.check: { exit, editedSince, tail }
+      let goalToolsAtLastCheck = 0; // toolCallsMade at the previous goal check
+      let goalNoProgress = 0;       // goal checks in a row with no tool call since the one before
+      let goalVerdictFailures = 0;  // judge answers in a row that could not be read
+      let goalAuditBlocks = 0;      // passes of goal.check the review found faked, this turn
+      let goalCheckDeclines = 0;    // times you declined goal.check since it last ran
       let callTemperature = temperature; // raised for a retry after a reasoning loop
       // Only worth running the hallucination guard at all if the user's request
       // could plausibly have wanted a file created/changed — avoids false
@@ -4204,15 +4551,14 @@ class NavyCoderViewProvider {
         // Model-facing code ignores unknown meta keys, and _turnLedgerParts
         // never reads it, so this costs the context window nothing.
         if (this.currentTurnId) meta.turnId = this.currentTurnId;
-        // A turn that did not finish says how it ended: out of steps, stopped,
-        // timed out, or failed. Whether or not it wrote anything - a turn cut
-        // off at the cap usually did, the narration beside its last tool call,
-        // and that is not a reply. The replay turns it into a sentence the
-        // model reads (src/turn-history.js); a reopened chat and an export say
-        // it under the turn.
+        // A turn that did not finish says how it ended: stopped, timed out, or
+        // failed. (Legacy sessions may also carry 'cap', from when turns had a
+        // fixed step limit; turn-history still renders that.) The replay turns
+        // it into a sentence the model reads (src/turn-history.js); a reopened
+        // chat and an export say it under the turn.
         const ended = error ? 'error'
           : this.abortController?.signal.aborted ? (turnSession.abortReason === 'timeout' ? 'timeout' : 'stopped')
-          : hitCap ? 'cap' : '';
+          : '';
         if (ended) {
           meta.ended = ended;
           if (toolCallsMade) meta.steps = toolCallsMade;
@@ -4245,14 +4591,121 @@ class NavyCoderViewProvider {
         this.messages.push(persistedTurn);
       };
 
-      for (let iteration = 0; iteration < maxIterations; iteration++) {
+      // No fixed iteration cap: a turn runs until the model finishes, the
+      // reasoning-loop / file-edit backstops stop it, or the user hits Stop.
+      for (let iteration = 0; ; iteration++) {
         if (this.abortController.signal.aborted) break;
         if (iteration > 0) {
-          this.view?.webview.postMessage({ type: 'stepProgress', step: iteration + 1, max: maxIterations });
+          this.view?.webview.postMessage({ type: 'stepProgress', step: iteration + 1 });
+        }
+        // CHECKPOINT. No turn has a hard limit, so a forgotten one could run
+        // for hours - one reached step 1,034 and ~84M tokens. Every
+        // navy.turnCheckpointTokens it asks whether to keep going, between
+        // steps so nothing is cut off, and waits - spending nothing - until
+        // you answer. Not a cap: one click carries on. A goal with its own
+        // --budget is governed by that instead. Asked before the watchdog is
+        // re-armed: waiting for you is not a hung model.
+        if (iteration > 0 && checkpointTokens > 0 && !(goal && goal.budget > 0)) {
+          const spentNow = turnSpent();
+          if (spentNow - lastCheckpointAt >= checkpointTokens) {
+            lastCheckpointAt = spentNow;
+            clearTimeout(this._watchdog);
+            const answer = await this._askUserRaw({
+              question: `Still working: this turn has made ${iteration} model calls and used about ${shortCount(spentNow)} tokens. Keep going?`,
+              options: [
+                { label: 'Keep going', detail: `Ask again after another ${shortCount(checkpointTokens)} tokens` },
+                { label: 'Stop here', detail: 'End the turn now - you can continue it later' },
+              ],
+            });
+            if (this.abortController.signal.aborted) break;
+            const stop = !answer || /^stop/i.test(String(answer.label || ''));
+            if (stop) {
+              const note = `Navy stopped at a checkpoint after about ${shortCount(spentNow)} tokens (${iteration} model calls)`
+                + (answer ? ', as you chose.' : '.') + ' Send "continue" to carry on from here.';
+              this.view?.webview.postMessage({ type: 'chunk', text: (lastAssistantText ? '\n\n' : '') + note });
+              lastAssistantText = (lastAssistantText ? lastAssistantText + '\n\n' : '') + note;
+              if (goalActive()) {
+                goal.status = 'paused';
+                goal.lastReason = `Stopped at a checkpoint after about ${shortCount(spentNow)} tokens. Resume to keep going, or clear the goal.`;
+                this._postGoal(goal);
+              }
+              break;
+            }
+            // Words typed into the card are guidance as well as a yes.
+            if (answer.text) messages.push({ role: 'user', content: `[At a checkpoint, the user said: "${String(answer.text).slice(0, 1000)}". Keep going, taking that into account.]` });
+          }
         }
         resetWatchdog();
-        // Keep the request within the context window on long multi-step tasks.
-        if (iteration > 0) this._compactMessages(messages);
+        // Something you added with /goal resume <note> while this turn worked:
+        // it is part of the goal now, and the model hears it at once.
+        if (goalActive() && goal._pendingNotes?.length) {
+          const notes = goal._pendingNotes.splice(0);
+          messages.push({ role: 'user', content: '[SYSTEM: The user added to the goal while you were working:\n'
+            + notes.map(n => '- ' + n).join('\n')
+            + '\nThis is part of the goal from now on, and the goal is checked against it. Take it into account in what you do next.]' });
+        }
+        // What the user sent while this turn worked reaches the model now, at
+        // the step boundary, not after the whole turn: the previous step's tool
+        // results are already in, so nothing is cut off mid-call. Saved on the
+        // turn's own request, so a reopened chat and the next turn both see it.
+        if (iteration > 0) {
+          for (const m of this._takeDeliverableMessages()) {
+            messages.push({ role: 'user', content: NavyCoderViewProvider.deliveredMessageText(m.prompt) });
+            const note = { ts: Date.now(), text: m.prompt };
+            deliveredMessages.push(note);
+            (turnUserRecord.added || (turnUserRecord.added = [])).push(note);
+          }
+        }
+        // A /goal with a token budget (--budget, navy.goalTokenBudget) pauses
+        // once this run has spent it - between steps, so nothing is cut off
+        // mid-edit. Resume gives it the budget again.
+        if (goalActive() && iteration > 0) {
+          goal.tokensUsed = goalSpent();
+          const spent = goal.tokensUsed - (Number(goal.runStartTokens) || 0);
+          if (goal.budget > 0 && spent >= goal.budget) {
+            goal.status = 'paused';
+            goal.lastReason = `Token budget reached: this run spent ${shortCount(spent)} of its ${shortCount(goal.budget)}. `
+              + `Resume for another ${shortCount(goal.budget)}, or clear the goal.`;
+            const note = 'Navy paused the goal. ' + goal.lastReason;
+            this.view?.webview.postMessage({ type: 'chunk', text: (lastAssistantText ? '\n\n' : '') + note });
+            lastAssistantText = (lastAssistantText ? lastAssistantText + '\n\n' : '') + note;
+            this._postGoal(goal);
+            break;
+          }
+        }
+        // Keep the request within the context window on long multi-step tasks:
+        // past navy.autoCompactAt, the turn's older steps are summarised
+        // (src/auto-compact.js); the lossy pruning after it is the backstop.
+        if (iteration > 0) {
+          compactState.host = host;
+          compactState.model = model;
+          compactState.signal = this.abortController.signal;
+          // The tool schemas ride on every request too - 3k to 5k tokens - and
+          // are not in `messages`, so the threshold is measured with them.
+          const toolsRef = extraToolsUnlocked ? null : TIER_API[toolTier];
+          if (compactState.toolsRef !== toolsRef || compactState.overheadChars === undefined) {
+            compactState.toolsRef = toolsRef;
+            compactState.overheadChars = JSON.stringify(toolsRef || TOOLS_API).length;
+          }
+          compactState.record = () => describeEvidence({
+            touched: [...taskChanges.touched.entries()],
+            deleted: taskChanges.deleted.filter(Boolean),
+            commands: evidenceCommands,
+            commandCount: evidenceCommandCount,
+            lastCheck,
+            plan: this._session.plan || [],
+            rejected: taskChanges.rejected,
+          }) + (deliveredMessages.length
+            // What the user said mid-turn is never left to a summary.
+            ? '\n\nMessages the user sent while you worked (follow them):\n' + deliveredMessages.map(d => '- ' + d.text).join('\n')
+            : '');
+          const compacted = await this._maybeAutoCompact(messages, compactState);
+          const pruned = this._compactMessages(messages);
+          // What was read before is no longer in front of the model. The read
+          // cache would otherwise answer a re-read with "already retrieved -
+          // use your existing context", for content it no longer has.
+          if (compacted || pruned) forgetReadsAfterChange();
+        }
         // The system message stays byte-identical for the whole turn. The plan
         // used to be re-written into it on every iteration, and since every
         // update_plan changed it, each one invalidated the prompt cache for
@@ -4287,7 +4740,16 @@ class NavyCoderViewProvider {
             clearTimeout(this._watchdog);
             if (!this._noVisionModels) this._noVisionModels = new Set();
             this._noVisionModels.add(lastUsedModel);
-            this.view?.webview.postMessage({ type: 'systemNotice', text: `${lastUsedModel} cannot take images, so Navy removed them from the conversation and carried on without them.` });
+            // If the user set a vision specialist, don't just carry on blind:
+            // have it look at the image(s) now and give the main model the
+            // description to work from (automatic vision routing). Otherwise
+            // keep the old behaviour — remove the image and continue.
+            const visionNote = await this._describeImagesForBlindModel(prompt).catch(() => '');
+            if (visionNote) {
+              messages.push({ role: 'user', content: visionNote });
+            } else {
+              this.view?.webview.postMessage({ type: 'systemNotice', text: `${lastUsedModel} cannot take images, so Navy removed them from the conversation and carried on without them.` });
+            }
             continue;
           }
           if (e?.name !== 'ReasoningLoopError') throw e;
@@ -4299,6 +4761,21 @@ class NavyCoderViewProvider {
           // rather than spend the step budget, and the provider's tokens, on
           // the same loop again.
           reasoningLoops++;
+          // A goal is not given up on because one stretch of reasoning looped:
+          // the model is told to drop the line of thought it is stuck in, and
+          // the turn goes on. Stop is still the person's to press.
+          if (reasoningLoops > REASONING_LOOP_RETRIES && goalActive()) {
+            reasoningLoops = 0;
+            stuckReason = stuckReason || 'its reasoning went in circles';
+            this.view?.webview.postMessage({ type: 'systemNotice', text: 'The model\'s reasoning looped again. Working toward the goal, so Navy told it to change approach rather than ending the turn.' });
+            messages.push({
+              role: 'user',
+              content: '[SYSTEM: Your reasoning went in circles again and Navy stopped it. Abandon the line of thought you were on. '
+                + 'Make one concrete tool call now that gathers new evidence or tries a different approach toward the goal. Do not deliberate first.]',
+            });
+            callTemperature = Math.min(1, Math.max(callTemperature, 0.6) + 0.2);
+            continue;
+          }
           if (reasoningLoops > REASONING_LOOP_RETRIES) {
             const note = 'Navy stopped this turn: the model\'s reasoning went in circles again - the same few sentences over and over, without acting. '
               + 'Try again, or lower the thinking level or switch model if it keeps happening.';
@@ -4347,7 +4824,7 @@ class NavyCoderViewProvider {
           // already-existing one-provider-per-turn assumption predating
           // navy.providerFallbacks, not something this feature makes worse
           // in a new way).
-          const liveCost = estimateCost(lastUsedProvider, lastUsedModel, turnPromptSoFar, turnCompletionSoFar, this._modelPricingOverrides());
+          const liveCost = estimateCost(lastUsedProvider, lastUsedModel, turnPromptSoFar, turnCompletionSoFar, this._modelPricingOverrides(), this._livePrice(lastUsedProvider, lastUsedModel));
           const estimatedCost = liveCost === null ? null : persisted.cost + liveCost;
           const costKnown = persisted.costKnown && liveCost !== null;
           this.view?.webview.postMessage({
@@ -4570,7 +5047,7 @@ class NavyCoderViewProvider {
         // on turns that edited. Off by default: on the hard eval it added a
         // quarter more prompt tokens and passed no more tasks. navy.selfReview
         // turns it on.
-        if (isDone && !selfReviewed && taskChanges.touched.size > 0 && !hitCap
+        if (isDone && !selfReviewed && taskChanges.touched.size > 0
             && vscode.workspace.getConfiguration('navy').get('selfReview', 'off') === 'on') {
           selfReviewed = true;
           const { diffs } = this._turnDiffs(this.currentTurnId, SELF_REVIEW_DIFF_CHARS);
@@ -4592,6 +5069,83 @@ class NavyCoderViewProvider {
           }
         }
 
+        // GOAL. A /goal turn does not end when the model decides it is done -
+        // only when the goal is verified (src/goal.js). It runs after every
+        // other gate above, so what it judges is the model's best attempt at
+        // finishing. Not met: the model is sent back with what is missing,
+        // pushed harder to change approach as the failed checks pile up, and
+        // the turn goes on. Met: the turn ends with the normal report below.
+        if (isDone && goalActive()) {
+          const sinceLast = toolCallsMade - goalToolsAtLastCheck;
+          goalToolsAtLastCheck = toolCallsMade;
+          goal.attempts++;
+          goal._autoResumes = 0;   // a check is progress: retries after a provider failure start over
+          goal.tokensUsed = goalSpent();
+          goal.status = 'checking';
+          this._postGoal(goal);
+          let verdict;
+          try {
+            verdict = await this._goalVerdict(goal, {
+              host, model, report: responseText, taskChanges, lastCheck, goalCheckRun, checkDeclines: goalCheckDeclines,
+              commands: evidenceCommands, commandCount: evidenceCommandCount,
+              plan: this._session.plan || [], signal: this.abortController.signal,
+            });
+          } finally {
+            if (goal.status === 'checking') goal.status = 'active';
+          }
+          const card = { type: 'goalCheck', attempt: goal.attempts, met: verdict.met, via: verdict.via, reason: verdict.reason };
+          if (verdict.met) {
+            goal.status = 'met';
+            goal.metAt = Date.now();
+            goal.lastReason = verdict.reason;
+            this.view?.webview.postMessage(card);
+            this._postGoal(goal);
+          } else if ((verdict.unreadable && ++goalVerdictFailures >= VERDICT_FAILURES_BEFORE_PAUSE)
+              || (verdict.tampered && ++goalAuditBlocks > AUDIT_BLOCKS_BEFORE_PAUSE)
+              || (verdict.declined && goalCheckDeclines >= CHECK_DECLINES_BEFORE_PAUSE)
+              || (sinceLast === 0 && goalNoProgress + 1 >= NO_PROGRESS_BEFORE_PAUSE)) {
+            // Cases where sending the model round again cannot help, so the
+            // goal pauses and says why instead of paying for the same answer:
+            //  - Navy cannot tell, which is not "not met": another lap would
+            //    not change the verifier;
+            //  - the check keeps being made to pass rather than made right;
+            //  - you declined the check command, the one thing that verifies it;
+            //  - the model keeps trying to finish without doing anything.
+            goal.status = 'paused';
+            goal.lastReason = verdict.unreadable
+              ? `Navy could not verify the goal (${verdict.reason}). Check the result yourself, then resume or clear the goal.`
+              : verdict.tampered
+                ? `The check was made to pass ${goalAuditBlocks} times by changing what it checks, not by fixing the work. Look at the change yourself, then resume with what you want (/goal resume <note>) or clear the goal.`
+                : verdict.declined
+                  ? `You declined \`${goal.check}\` ${goalCheckDeclines} times, and the goal cannot be verified without it. Resume when it may run - or say how to verify it with /goal resume <note> - or clear the goal.`
+                  : `The model tried to finish ${goalNoProgress + 1} times in a row without doing anything between them. It is stuck: resume with a hint (/goal resume <note>), or clear the goal.`;
+            this.view?.webview.postMessage({ ...card, paused: true, reason: goal.lastReason });
+            this._postGoal(goal);
+          } else {
+            if (!verdict.unreadable) goalVerdictFailures = 0;
+            goalNoProgress = sinceLast === 0 ? goalNoProgress + 1 : 0;
+            const changeApproach = goal.attempts % CHANGE_APPROACH_EVERY === 0 || goalNoProgress >= 2;
+            // Also what hands the turn to navy.escalationModel, when one is set.
+            if (changeApproach) stuckReason = stuckReason || `the goal is still not met after ${goal.attempts} checks`;
+            goal.lastReason = verdict.reason;
+            this.view?.webview.postMessage(card);
+            this._postGoal(goal);
+            messages.push({
+              role: 'user',
+              content: goalNudge({
+                attempt: goal.attempts,
+                reason: verdict.reason,
+                unreadable: Boolean(verdict.unreadable),
+                noProgress: goalNoProgress > 0,
+                changeApproach,
+                rejected: taskChanges.rejected.map(p => path.basename(p)).filter(Boolean),
+                check: goal.check,
+              }),
+            });
+            continue;
+          }
+        }
+
         if (isDone) {
           this.lastReply = responseText;
 
@@ -4599,8 +5153,13 @@ class NavyCoderViewProvider {
           const changedFiles = [...taskChanges.touched.entries()];
           const deletedFiles = taskChanges.deleted.filter(Boolean);
           const ranCmds = taskChanges.commands;
+          // The plain "N files changed / Deleted / Commands" summary just
+          // repeats the diff and terminal cards already shown inline, so it is
+          // off by default (navy.changeSummary). The ⚠️ warnings below are NOT
+          // gated by it - they report something wrong that the cards do not.
           let footer = '';
-          if (changedFiles.length || deletedFiles.length || ranCmds.length) {
+          const showChangeSummary = vscode.workspace.getConfiguration('navy').get('changeSummary', false);
+          if (showChangeSummary && (changedFiles.length || deletedFiles.length || ranCmds.length)) {
             const parts = [];
             if (changedFiles.length) {
               const fileList = changedFiles.map(([p, type]) =>
@@ -4675,9 +5234,6 @@ class NavyCoderViewProvider {
           break;
         }
 
-        // Last iteration — model is still using tools, meaning the task is unfinished.
-        if (iteration === maxIterations - 1) { hitCap = true; }
-
         usedTools = true;
         const toolResults = [];
         // Vision messages produced by tool results (browser_screenshot). Kept out
@@ -4687,7 +5243,7 @@ class NavyCoderViewProvider {
         // A model that takes a real action has broken out of any earlier loop.
         // reasoningLoops is a budget for CONSECUTIVE loops with no progress
         // between them, not a count of every loop in the turn - without this
-        // reset a long, productive turn (reverse-engineer a binary, write the
+        // reset a long, productive turn (audit a large repo, write the
         // files, 70+ steps) was ended at its second ever loop, dozens of steps
         // after the first, as if it were stuck on the same one. Acting once
         // clears it; looping again right away still stops the turn.
@@ -4885,8 +5441,22 @@ class NavyCoderViewProvider {
               // that came with the screenshot instead; the user still sees it.
               if (!this._modelSeesImages(lastUsedModel)) {
                 imageToModel = false;
-                result += `\n\n[${lastUsedModel} cannot see images, so the screenshot itself was not sent to you. Work from the automated checks above, browser_snapshot for what is on the page, and browser_evaluate to measure anything else.]`;
+                // Keep the screenshot reachable by a vision specialist.
+                if (imageForModel?.data) {
+                  this._session.latestScreenshot = `data:${imageForModel.mediaType};base64,${imageForModel.data}`;
+                }
+                result += `\n\n[${lastUsedModel} cannot see images, so the screenshot itself was not sent to you. Work from the automated checks above, browser_snapshot for what is on the page, and browser_evaluate to measure anything else.${this._visionConsultHint()}]`;
               }
+            }
+
+            // A tool whose result must read differently in the chat than for the
+            // model returns { __display, text }: an ask_user answer holding a
+            // secret (a password, an API key) gives the model the value, while
+            // the chat - and the saved chat file - shows it masked.
+            let displayResult = null;
+            if (result && typeof result === 'object' && typeof result.__display === 'string') {
+              displayResult = result.__display;
+              result = String(result.text || '');
             }
 
             // Track non-command failures the same way. An "Error:"-prefixed
@@ -4935,6 +5505,12 @@ class NavyCoderViewProvider {
               if (exitCode !== undefined) {
                 const exit = parseInt(exitCode, 10);
                 lastCheck = { cmd: tool.args?.command || tool.args?.filter || tool.name, exit, editedSince: false };
+                // The run that decides a /goal --check. Its output tail goes back
+                // to the model as the reason, without the notes Navy appended.
+                if (goal?.check && commandMatchesCheck(tool.args?.command, goal.check)) {
+                  goalCheckRun = { exit, editedSince: false, tail: String(result).split('\n\n[SYSTEM:')[0].slice(-800).trim() };
+                  goalCheckDeclines = 0;
+                }
                 if (exit === 0) {
                   checkHistory.delete(cmdKey);
                   this._notePlanEvidence('pass');
@@ -4960,6 +5536,17 @@ class NavyCoderViewProvider {
               const exitMatch = String(result).match(/^Exit code: (\d+)/);
               if (exitMatch && taskChanges.commands.length < 8) {
                 taskChanges.commands.push({ cmd: tool.args?.command || tool.args?.filter || '', exit: parseInt(exitMatch[1]) });
+              }
+              // The evidence a /goal check and a compaction record stand on keeps
+              // the LATEST commands: the footer's list above keeps the first
+              // eight, and on a long turn the run that matters comes last.
+              if (exitMatch) {
+                // With the end of what it printed: the /goal verifier judges what
+                // a run showed, not only that it ran.
+                const out = outputTail(result);
+                evidenceCommands.push({ cmd: tool.args?.command || tool.args?.filter || '', exit: parseInt(exitMatch[1]), ...(out ? { out } : {}) });
+                if (evidenceCommands.length > EVIDENCE_COMMANDS_MAX) evidenceCommands.shift();
+                evidenceCommandCount++;
               }
             }
             // Anything that may have changed the workspace — a write, a delete, a
@@ -4987,9 +5574,16 @@ class NavyCoderViewProvider {
               failedCommands.clear();
               for (const h of checkHistory.values()) h.editedSince = true;
               if (lastCheck) lastCheck.editedSince = true;
+              if (goalCheckRun) goalCheckRun.editedSince = true;
             }
             if (WRITE_TOOLS.has(tool.name) && /^(?:Rejected|Edit cancelled)\b/.test(resultText)) {
               taskChanges.rejected.push(tool.args?.path || '');
+            }
+            // You declined the goal's own check command. The goal check that
+            // follows must not answer "run it" - the thing just refused.
+            if (goal?.check && COMMAND_TOOLS.has(tool.name) && /^Command rejected by user/.test(resultText)
+                && commandMatchesCheck(tool.args?.command, goal.check)) {
+              goalCheckDeclines++;
             }
             // Record successful file writes + auto-verify with fresh diagnostics.
             if (WRITE_TOOLS.has(tool.name) && typeof result === 'string' && result.startsWith('Applied to')) {
@@ -5032,8 +5626,24 @@ class NavyCoderViewProvider {
             if (tool.name === 'rename_symbol' && typeof result === 'string' && result.startsWith('Renamed')) {
               taskChanges.touched.set(tool.args?.name || 'symbol', 'renamed');
             }
+            // A delegate_task sub-agent's changes are this turn's changes: the
+            // change report, a /goal check and the "Changed:" claim check all
+            // see what it did, exactly as if this turn had made the calls.
+            if (tool.name === 'delegate_task' && this._session._lastTaskAgentRecord) {
+              const sub = this._session._lastTaskAgentRecord;
+              this._session._lastTaskAgentRecord = null;
+              for (const [p, kind] of sub.touched) taskChanges.touched.set(p, kind === 'renamed' ? 'renamed' : 'modified');
+              for (const p of sub.deleted) taskChanges.deleted.push(p);
+              for (const c of sub.commands) {
+                if (c.exit == null) continue;
+                evidenceCommands.push({ cmd: c.cmd, exit: c.exit });
+                if (evidenceCommands.length > EVIDENCE_COMMANDS_MAX) evidenceCommands.shift();
+                evidenceCommandCount++;
+              }
+              if (sub.touched.length) forgetReadsAfterChange();
+            }
 
-            postToolResult(tool.name, tool.args, result, callId);
+            postToolResult(tool.name, tool.args, displayResult ?? result, callId);
             // The model is not the only one who should see the picture. Awaited,
             // and after the tool's own card, so the thumbnail lands under the
             // tool that took it and is recorded while this turn is still open.
@@ -5068,21 +5678,6 @@ class NavyCoderViewProvider {
             : `\n\n[SYSTEM: ${consecutiveReadOnlyIters} consecutive iterations of reading. If you can answer accurately now, write the answer. Read further only for something specific you still need.]`;
           const last = toolResults[toolResults.length - 1];
           last.content = String(last.content) + nudge;
-        }
-
-        // Running out of steps: said while there is still room to write the
-        // reply. Without it a long run - a playthrough above all - explored
-        // right up to the cap and ended with nothing to show for it. Said on
-        // the first tool results inside the window rather than at one exact
-        // step, so an iteration that left early (a nudge, a reply with no
-        // tools) cannot skip it.
-        const stepsLeft = maxIterations - (iteration + 1);
-        if (!wrapUpSent && stepsLeft <= WRAP_UP_STEPS && maxIterations > WRAP_UP_STEPS * 2 && toolResults.length > 0) {
-          wrapUpSent = true;
-          const last = toolResults[toolResults.length - 1];
-          last.content = String(last.content) + `\n\n[SYSTEM: This turn will be cut off in ${stepsLeft} more steps. Stop exploring now. `
-            + 'Close anything you opened (browser_close, if a browser is open), then write your reply with what you have — '
-            + 'including, plainly, what you did not get to. A turn that runs out of steps without a reply delivers nothing.]';
         }
 
         // A plan the model set and then stopped looking at is the drift the plan
@@ -5137,14 +5732,22 @@ class NavyCoderViewProvider {
         // Classified + redacted: plain-language cause, concrete next steps, no account ids.
         this.log?.('provider error: ' + error.message);
         const shown = formatProviderError(providerLabel, error.message);
+        turnError = shown;
+        // Judged on the RAW message, not the formatted one - see
+        // isTransientProviderError. A 403/forbidden, a bad key, no quota: not
+        // transient, so a goal pauses at once instead of retrying three times.
+        turnErrorTransient = isTransientProviderError(error.message);
         this.view?.webview.postMessage({ type: 'error', message: shown });
         // So does one that failed after drawing something, with the error it
         // ended on. One that failed before drawing anything is not saved.
         try { persistTurn?.({ error: shown }); } catch (e) { this.log?.('saving the failed turn failed: ' + e.message); }
         // The turn made real progress before failing — offer a one-click resume.
-        if (usedTools) this.view?.webview.postMessage({ type: 'errorContinue' });
+        // Not for a goal, which resumes itself (_goalAfterTurn).
+        if (usedTools && !goalActive()) this.view?.webview.postMessage({ type: 'errorContinue' });
       }
     } finally {
+      // Read before the controller is dropped below.
+      const turnAborted = Boolean(this.abortController?.signal.aborted);
       endTurnCards(turnSession);
       clearInterval(this._heartbeat);
       this._heartbeat = undefined;
@@ -5155,7 +5758,26 @@ class NavyCoderViewProvider {
       this._sendSessionList(); // tab strip's busy spinner reflects this session's turn ending
       if (this.statusBarItem) this.statusBarItem.text = '☸ Navy';
       this.view?.webview.postMessage({ type: 'done' });
-      if (hitCap) this.view?.webview.postMessage({ type: 'capReached', steps: maxIterations });
+      if (goal && turnSession.goalTurn === goal) turnSession.goalTurn = null;
+      // A goal turn that ended without its goal met: a Stop pauses it, a
+      // provider failure or a timeout resumes it on its own. Before the save,
+      // so the goal's state is what gets written.
+      if (goal) {
+        // This turn's spend and record join the goal's, whatever ended it.
+        try {
+          if (goalSpent) goal.tokensUsed = goalSpent();
+          if (goalTurnRecord) mergeGoalLedger(goal, goalTurnRecord());
+        } catch (e) { this.log?.('goal ledger update failed: ' + e.message); }
+        try {
+          this._goalAfterTurn(goal, {
+            stopped: turnAborted,
+            timedOut: turnAborted && turnSession.abortReason === 'timeout',
+            error: turnError,
+            transient: turnErrorTransient,
+            steps: goalSteps(),
+          });
+        } catch (e) { this.log?.('goal follow-up failed: ' + e.message); }
+      }
       // Persist the session after every turn — wrapped so a write failure never
       // prevents 'done' from being sent or the queue from draining.
       try { await this.saveProjectSession(); } catch (e) { this.log?.('session save failed: ' + e.message); }
@@ -5277,7 +5899,7 @@ class NavyCoderViewProvider {
       if (!t) continue;
       prompt += t.prompt || 0;
       completion += t.completion || 0;
-      const c = estimateCost(m.meta.provider, m.meta.model, t.prompt || 0, t.completion || 0, this._modelPricingOverrides());
+      const c = estimateCost(m.meta.provider, m.meta.model, t.prompt || 0, t.completion || 0, this._modelPricingOverrides(), this._livePrice(m.meta.provider, m.meta.model));
       if (c === null) costKnown = false; else cost += c;
     }
     return { prompt, completion, cost, costKnown };
@@ -5493,6 +6115,8 @@ class NavyCoderViewProvider {
     }
   }
 
+  // Returns whether it was over the cap and pruned (the caller then forgets
+  // what was read, since the model no longer has it).
   // Mid-turn context compaction: when the accumulated conversation gets too large,
   // replace the OLDEST tool results with a stub so long agent tasks don't blow the
   // model's context window. Messages are edited in place (never removed) so
@@ -5503,7 +6127,7 @@ class NavyCoderViewProvider {
     const KEEP_RECENT_ASSISTANT = 3; // ditto for the model's own recent reasoning
     const sizeOf = (m) => typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length;
     let total = assembledCharSize(messages);
-    if (total <= MAX_CHARS) return;
+    if (total <= MAX_CHARS) return false;
 
     // Pasted images dominate the budget (megabytes of base64) — once we're over,
     // strip image blocks from all but the LAST vision message, keeping its text.
@@ -5517,7 +6141,7 @@ class NavyCoderViewProvider {
       m.content = texts.join('\n') + '\n[Image(s) removed from context to stay within the window.]';
       total -= before - sizeOf(m);
     }
-    if (total <= MAX_CHARS) return;
+    if (total <= MAX_CHARS) return true;
 
     const toolIdxs = [];
     messages.forEach((m, i) => {
@@ -5535,14 +6159,14 @@ class NavyCoderViewProvider {
       m.content = m.role === 'tool' ? note : `<tool_result name="pruned">\n${note}\n</tool_result>`;
       total -= before - sizeOf(m);
     }
-    if (total <= MAX_CHARS) return;
+    if (total <= MAX_CHARS) return true;
 
     // Tool output is gone and it still does not fit. What is left is the
-    // model's OWN accumulated text: a turn is allowed up to maxToolIterations
-    // (100 by default) model calls, and every one of them can leave a paragraph
-    // of reasoning behind. Nothing used to bound that — the compactor pruned
-    // tool results and then had nothing else it was willing to touch, so a
-    // single long turn could walk into the ceiling with no way back.
+    // model's OWN accumulated text: a turn runs for as many model calls as the
+    // task needs, and every one of them can leave a paragraph of reasoning
+    // behind. Nothing used to bound that — the compactor pruned tool results
+    // and then had nothing else it was willing to touch, so a single long turn
+    // could walk into the ceiling with no way back.
     //
     // Only the TEXT is trimmed, never tool_calls: those pair with the
     // tool_result messages that follow them, and dropping one strands the
@@ -5571,6 +6195,7 @@ class NavyCoderViewProvider {
         + '\n[…earlier reasoning trimmed to stay within the context window.]';
       total -= before - sizeOf(m);
     }
+    return true;
   }
 
   // Promise-chain mutex: file-mutating tools from the main turn and background
@@ -5964,6 +6589,8 @@ class NavyCoderViewProvider {
         case 'find_references': return await this.toolFindReferences(tool.args.name);
         case 'web_search': return await this.toolWebSearch(tool.args.query, tool.args.maxResults);
         case 'delegate_research': return await this.toolDelegateResearch(tool.args.task, tool.args.maxSteps);
+        case 'delegate_task': return await this.toolDelegateTask(tool.args.task, tool.args.maxSteps);
+        case 'consult_specialist': return await this.toolConsultSpecialist(tool.args.category, tool.args.question);
         case 'update_plan': return await this.toolUpdatePlan(tool.args.steps);
         case 'list_mcp_resources': return this.toolListMcpResources();
         case 'read_mcp_resource': return await this.toolReadMcpResource(tool.args.uri);
@@ -6098,7 +6725,10 @@ class NavyCoderViewProvider {
     // has given Navy to work with. It is added only when no folder is open, so
     // it can never widen containment for a real workspace.
     const looseDir = openFolders.length === 0 ? this._activeFileDir() : '';
-    const root = this.projectRoot || openFolders[0] || looseDir;
+    // projectRoot widens containment only while it sits inside an open folder
+    // (see adoptConfiguredProjectRoot): it must never be a way out of them.
+    const pinned = this.projectRoot && rootBelongsToWorkspace(this.projectRoot, openFolders) ? this.projectRoot : '';
+    const root = pinned || openFolders[0] || looseDir;
     if (!root) throw new Error('No project root — open a file or a folder before using file tools');
 
     const candidate = path.isAbsolute(inputPath) ? inputPath : path.join(root, inputPath);
@@ -6116,15 +6746,29 @@ class NavyCoderViewProvider {
       throw new Error(`Path is outside the ${scope}: ${inputPath}. File tools cannot reach outside it — use a path inside the project (relative to its root), not an absolute path elsewhere on the machine.`);
     }
 
-    // Resolve symlinks to prevent traversal through symlinks inside the workspace
-    try {
-      const real = fold(fs.realpathSync(candidate));
-      const realRoots = normalRoots.map(r => { try { return fold(fs.realpathSync(r)); } catch { return r; } });
-      if (!realRoots.some(r => real === r || real.startsWith(r + path.sep))) {
-        throw new Error('Path resolves outside the project via symlink: ' + inputPath);
+    // Resolve symlinks to prevent traversal through symlinks inside the workspace.
+    // A file that does not exist yet is checked through its nearest existing
+    // ancestor: a repository can commit a symlinked DIRECTORY (notes -> ~/.ssh),
+    // and a write to the new file notes/authorized_keys passes the lexical check
+    // above while landing outside the project. The lexical check alone is only
+    // enough when no part of the path is a link.
+    const realRoots = normalRoots.map(r => { try { return fold(fs.realpathSync(r)); } catch { return r; } });
+    let existing = path.normalize(candidate);
+    let rest = '';
+    for (;;) {
+      try {
+        const real = fold(path.join(fs.realpathSync(existing), rest));
+        if (!realRoots.some(r => real === r || real.startsWith(r + path.sep))) {
+          throw new Error('Path resolves outside the project via symlink: ' + inputPath);
+        }
+        break;
+      } catch (e) {
+        if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+        const parent = path.dirname(existing);
+        if (parent === existing) break;   // nothing on the path exists: nothing to follow
+        rest = path.join(path.basename(existing), rest);
+        existing = parent;
       }
-    } catch (e) {
-      if (e.code !== 'ENOENT') throw e; // file not yet created — lexical check above is sufficient
     }
 
     return candidate;
@@ -6364,6 +7008,7 @@ class NavyCoderViewProvider {
     if (scan.files >= SEARCH_FALLBACK_MAX_FILES) { scan.capped = true; return; }
     const entries = await fs.promises.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;   // a link can point outside the project
       if (results.length >= 20) return;
       if (scan.files >= SEARCH_FALLBACK_MAX_FILES) { scan.capped = true; return; }
       const full = path.join(dir, entry.name);
@@ -6421,11 +7066,12 @@ class NavyCoderViewProvider {
   async toolDeleteFile(inputPath) {
     const filePath = this.resolveWorkspacePath(inputPath);
     const basename = path.basename(filePath);
-    if (!this._editsAutoApproved()) {
+    if (!this._editsAutoApproved(filePath)) {
       // Modal dialogs add their own Cancel button — only pass the confirm action.
+      const warning = runsOnItsOwnWarning(filePath);
       const choice = await vscode.window.showWarningMessage(
         `Navy wants to delete ${basename}. It will be moved to the Recycle Bin.`,
-        { modal: true },
+        { modal: true, ...(warning ? { detail: warning } : {}) },
         'Delete'
       );
       if (choice !== 'Delete') return `Deletion of ${basename} cancelled by user.`;
@@ -6455,10 +7101,11 @@ class NavyCoderViewProvider {
     const src = this.resolveWorkspacePath(fromPath);
     const dst = this.resolveWorkspacePath(toPath);
     const fromName = path.basename(src);
-    if (!this._editsAutoApproved()) {
+    if (!this._editsAutoApproved(src, dst)) {
+      const warning = runsOnItsOwnWarning(src, dst);
       const choice = await vscode.window.showWarningMessage(
         `Navy wants to rename ${fromName} → ${toPath}`,
-        { modal: true },
+        { modal: true, ...(warning ? { detail: warning } : {}) },
         'Rename'
       );
       if (choice !== 'Rename') return `Rename of ${fromName} cancelled by user.`;
@@ -6516,7 +7163,7 @@ class NavyCoderViewProvider {
         }
       }
 
-      if (!this._editsAutoApproved()) {
+      if (!this._editsAutoApproved(...entries.map(([u]) => u.fsPath))) {
         const choice = await vscode.window.showWarningMessage(
           `Navy wants to rename "${name}" → "${newName}" across ${entries.length} file${entries.length !== 1 ? 's' : ''} (structural, all references).`,
           { modal: true }, 'Rename'
@@ -6579,7 +7226,9 @@ class NavyCoderViewProvider {
   }
 
   async toolGitDiff(filePath, staged = false) {
-    const args = ['diff'];
+    // No external diff tools or textconv drivers: both are programs the
+    // repository's own config can name.
+    const args = ['diff', '--no-ext-diff', '--no-textconv'];
     if (staged) args.push('--staged');
     if (filePath) args.push('--', this.resolveWorkspacePath(filePath));
     const out = await this.runGit(args);
@@ -6590,11 +7239,16 @@ class NavyCoderViewProvider {
     return await this.runGit(['log', `--oneline`, `-${Math.min(count, 50)}`, '--decorate']);
   }
 
+  // git reads the repository's own .git/config, which can name programs for
+  // it to run (core.fsmonitor on every status, diff and filter drivers), and
+  // a folder downloaded as an archive carries that config with it. So the
+  // model's git tools refuse in an untrusted workspace, like _gitQuiet does.
   async runGit(args) {
+    if (!workspaceIsTrusted()) return UNTRUSTED_REFUSAL('run git');
     const root = this.projectRoot || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!root) return 'No workspace open';
     return new Promise((resolve) => {
-      const proc = spawn('git', args, { cwd: root });
+      const proc = spawn('git', ['-c', 'core.fsmonitor=false', ...args], { cwd: root, windowsHide: true });
       let out = '';
       let err = '';
       proc.stdout.on('data', d => { out += d.toString(); });
@@ -7110,6 +7764,7 @@ class NavyCoderViewProvider {
       let entries;
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
+        if (e.isSymbolicLink()) continue;   // a link can point outside the project
         if (results.length >= cap) return;
         if (e.isDirectory()) {
           if (!SKIP.has(e.name) && !e.name.startsWith('.')) await walk(path.join(dir, e.name), depth + 1);
@@ -7178,6 +7833,7 @@ class NavyCoderViewProvider {
       let entries;
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
+        if (e.isSymbolicLink()) continue;   // a link can point outside the project
         if (results.length >= 30) return;
         const full = path.join(dir, e.name);
         if (e.isDirectory()) {
@@ -7339,10 +7995,11 @@ class NavyCoderViewProvider {
     const id = this.generateId();
 
     this.view?.webview.postMessage({
-      type: 'pendingDiff', id, path: inputPath, oldText, newText
+      type: 'pendingDiff', id, path: inputPath, oldText, newText,
+      warning: runsOnItsOwnWarning(filePath) || undefined,
     });
 
-    if (this._editsAutoApproved()) {
+    if (this._editsAutoApproved(filePath)) {
       try {
         this.createCheckpoint(filePath, oldText, newText);
         await vscode.workspace.fs.writeFile(vscode.Uri.file(filePath), Buffer.from(newText, 'utf8'));
@@ -7536,7 +8193,6 @@ class NavyCoderViewProvider {
       const host = config.get('host', 'http://localhost:11434').replace(/\/$/, '');
       const model = this.currentModel || config.get('model', '');
       const temperature = config.get('temperature', 0.2);
-      const maxIter = config.get('maxToolIterations', 100);
 
       const built = await this._buildSystemPrompt({ prompt, model, background: true });
       const bgMessages = [
@@ -7545,8 +8201,27 @@ class NavyCoderViewProvider {
       ];
 
       let usedTools = false;
+      // Nobody is watching a background task, and nothing caps its steps, so it
+      // stops itself when it is plainly stuck: the same call, with the same
+      // arguments, coming back the same (or failing) BG_REPEAT_LIMIT times.
+      const repeats = new Map(); // call key -> { result, failed, count }
+      let stuck = '';
+      // Compacted like the chat's turns, silently - its notes have no place in
+      // the chat's transcript. Without it a long task grew until the provider
+      // refused the request.
+      const bgCompact = {
+        requestIdx: 1, requestMessage: bgMessages[1], task: prompt, summary: '', compactions: 0, compactedSteps: 0,
+        host, model, signal: ctrl.signal, silent: true,
+      };
 
-      for (let iter = 0; iter < maxIter; iter++) {
+      // No fixed iteration cap — the loop ends when the model stops calling
+      // tools (below), when it is stuck (above), or when the task is aborted.
+      for (let step = 0; ; step++) {
+        if (ctrl.signal.aborted) break;
+        if (step > 0) {
+          await this._maybeAutoCompact(bgMessages, bgCompact);
+          this._compactMessages(bgMessages);
+        }
         const { text, nativeToolCalls } = await streamAssistant(this,
           host, model, bgMessages, temperature,
           ctrl.signal,
@@ -7582,17 +8257,33 @@ class NavyCoderViewProvider {
           // and take the one question slot the chat's own turn needs.
           const result = tool.name === 'ask_user'
             ? 'Error: a background task cannot ask the user — nobody is watching it. Choose the most reasonable option yourself, say which you chose and why, and carry on.'
-            : await this.executeTool(tool, bgTurnId);
+            // Under the task's OWN Stop: its Abort kills a command it is running,
+            // and the chat's Stop leaves it alone (see callSignal).
+            : await callSignal.run(ctrl.signal, () => this.executeTool(tool, bgTurnId));
           post('toolResult', { tool: tool.name, result: String(result).slice(0, 800) });
           if (nativeToolCalls.length > 0) {
             toolResults.push({ role: 'tool', tool_call_id: tool.id || '', content: String(result) });
           } else {
             toolResults.push({ role: 'user', content: '<tool_result name="' + tool.name + '">\n' + result + '\n</tool_result>' });
           }
+          const key = tool.name + ':' + JSON.stringify(tool.args || {});
+          const resultText = String(result);
+          const failed = /^(?:Error\b|Exit code: [1-9])/.test(resultText);
+          const prev = repeats.get(key);
+          const count = prev && (prev.result === resultText || (failed && prev.failed)) ? prev.count + 1 : 1;
+          repeats.set(key, { result: resultText, failed, count });
+          if (count >= BG_REPEAT_LIMIT && !stuck) {
+            stuck = `it called ${tool.name} with the same arguments ${count} times and ${failed ? 'it failed every time' : 'got the same result every time'}`;
+          }
         }
         for (const tr of toolResults) bgMessages.push(tr);
+        if (stuck) break;
       }
 
+      if (stuck) {
+        post('error', { message: `Background task stopped: ${stuck}. Start it again with more detail, or run it in the chat where you can steer it.` });
+        return;
+      }
       post('done');
     } catch (e) {
       if (e.name === 'AbortError') post('aborted');
@@ -7636,9 +8327,10 @@ class NavyCoderViewProvider {
   }
 
   async toolGitBlame(filePath, startLine, endLine) {
+    if (!workspaceIsTrusted()) return UNTRUSTED_REFUSAL('run git');   // see runGit
     const absPath = this.resolveWorkspacePath(filePath);
     const root = this.projectRoot || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || path.dirname(absPath);
-    const args = ['blame', '--date=short', '-w'];
+    const args = ['-c', 'core.fsmonitor=false', 'blame', '--date=short', '-w', '--no-textconv'];
     if (startLine) {
       args.push('-L', endLine ? `${startLine},${endLine}` : `${startLine},${startLine}`);
     }
@@ -7855,6 +8547,137 @@ ${task.trim()}`;
     return finalText.trim();
   }
 
+  // ── delegate_task: a sub-agent that does WORK ──────────────────────────────
+  // Where delegate_research only reads, this one edits files and runs commands.
+  // It is not a way around anything: every call goes through executeTool, so
+  // the same approval cards, workspace-trust refusals, path containment and
+  // goal host checks apply as when the main model makes the call itself, and
+  // its edits join the CURRENT turn's undo group (Undo Last Turn reverts them).
+  // What it may not do is what would let it act behind the user's back or take
+  // over the parent: ask questions, rewrite the parent's plan, touch memory,
+  // or delegate again. One at a time, on the parent turn's Stop.
+  //
+  // Returns its report plus an exact record of what it changed and ran, and
+  // leaves the same record on the session for the parent turn to fold into its
+  // own change tracking (see the delegate_task branch in _askNavyTurn).
+  async toolDelegateTask(task, maxSteps) {
+    if (!task || !String(task).trim()) return 'Error: task is required — describe the work completely; the sub-agent knows nothing of this conversation.';
+    if (this._session._taskAgentRunning) return '[Refused: a delegate_task sub-agent is already running. Wait for its report, then delegate the next task.]';
+    const parsed = parseInt(maxSteps, 10);
+    const steps = Math.min(Math.max(Number.isFinite(parsed) ? parsed : 30, 1), 60);
+    this._session._taskAgentRunning = true;
+    this._session._lastTaskAgentRecord = null;
+    try {
+      return await this._runTaskAgent(String(task).trim(), steps);
+    } finally {
+      this._session._taskAgentRunning = false;
+    }
+  }
+
+  async _runTaskAgent(task, steps) {
+    const config = vscode.workspace.getConfiguration('navy');
+    const model = this._session.activeModel || config.get('model', '');
+    const host = config.get('host', 'http://localhost:11434').replace(/\/$/, '');
+    const temperature = config.get('temperature', 0.2);
+    const signal = this.abortController?.signal;
+    const built = await this._buildSystemPrompt({ prompt: task, model, background: true, subagent: true });
+    const messages = [
+      { role: 'system', content: built.system },
+      { role: 'user', content: built.turnContext + '\n\n---\n\nTASK (from the agent that delegated it to you):\n' + task },
+    ];
+    const record = { touched: new Map(), deleted: [], commands: [] };
+    const repeats = new Map();
+    let finalText = '';
+    let used = 0;
+    let stuck = '';
+    let ranOut = false;
+    // Live in the chat, so the user sees what the sub-agent is doing and the
+    // approval cards it raises are not a surprise.
+    const post = (m) => this.view?.webview.postMessage(m);
+    post({ type: 'systemNotice', text: `Sub-agent started: ${task.length > 160 ? task.slice(0, 157) + '…' : task}` });
+
+    for (let step = 0; ; step++) {
+      if (signal?.aborted) { finalText = finalText || '[Stopped by the user before the sub-agent finished.]'; break; }
+      if (step >= steps) { ranOut = true; break; }
+      if (step > 0) this._compactMessages(messages);
+      let streamed;
+      try {
+        streamed = await streamAssistant(this, host, model, messages, temperature, signal, () => {}, null, TASK_AGENT_API);
+      } catch (e) {
+        if (e?.name === 'AbortError') { finalText = finalText || '[Stopped by the user before the sub-agent finished.]'; break; }
+        finalText = `Sub-agent failed: ${e.message}` + (finalText ? `\n\nIts last report before the failure:\n${finalText}` : '');
+        break;
+      }
+      const { text, nativeToolCalls, tokenCounts } = streamed;
+      this.subAgentTokens.prompt += tokenCounts?.prompt || 0;
+      this.subAgentTokens.completion += tokenCounts?.completion || 0;
+      this._normalizeToolCallIds(nativeToolCalls);
+      messages.push(nativeToolCalls.length
+        ? { role: 'assistant', content: text || '', tool_calls: nativeToolCalls }
+        : { role: 'assistant', content: text || '' });
+      if (text?.trim()) finalText = text;
+      const calls = nativeToolCalls.length
+        ? nativeToolCalls.map(tc => {
+            let args = {};
+            try { args = typeof tc.function.arguments === 'string' ? JSON.parse(tc.function.arguments) : (tc.function.arguments || {}); }
+            catch (e) { args = { __parseError: e.message, tool: tc.function.name }; }
+            return { name: tc.function.name, args, id: tc.id || '' };
+          })
+        : parseToolCalls(text);
+      const work = calls.filter(t => t.name !== 'finish');
+      if (!work.length) break;   // no more tool calls: finalText is its report
+
+      for (const tool of work) {
+        if (signal?.aborted) break;
+        let result;
+        if (TASK_AGENT_BLOCKED.has(tool.name)) {
+          result = `[Refused: "${tool.name}" is not available to a sub-agent. `
+            + (tool.name === 'ask_user' ? 'Nobody can answer you here: make the most reasonable choice, and say in your report which one you made.]'
+              : 'Do the work with the file and command tools, and put anything else in your report.]');
+        } else {
+          used++;
+          const callId = 'sub-' + this.generateId();
+          post({ type: 'toolCall', tool: tool.name, args: tool.args, callId });
+          try { result = await this.executeTool(tool); }
+          catch (e) { result = 'Error: ' + e.message; }
+          post({ type: 'toolResult', tool: tool.name, result: String(result).slice(0, 2000), callId });
+          noteTaskAgentEffect(record, tool, result);
+        }
+        messages.push(makeToolResultMessage(tool, result, nativeToolCalls.length > 0));
+        // The background task's stuck check: the same call, coming back the
+        // same (or failing) BG_REPEAT_LIMIT times, means it is going nowhere.
+        const key = tool.name + ':' + JSON.stringify(tool.args || {});
+        const resultText = String(result);
+        const failed = /^(?:Error\b|Exit code: [1-9]|\[Refused)/.test(resultText);
+        const prev = repeats.get(key);
+        const count = prev && (prev.result === resultText || (failed && prev.failed)) ? prev.count + 1 : 1;
+        repeats.set(key, { result: resultText, failed, count });
+        if (count >= BG_REPEAT_LIMIT && !stuck) {
+          stuck = `it called ${tool.name} with the same arguments ${count} times and ${failed ? 'it failed every time' : 'got the same result every time'}`;
+        }
+      }
+      if (stuck) break;
+    }
+
+    const plain = {
+      touched: [...record.touched.entries()],
+      deleted: record.deleted.slice(),
+      commands: record.commands.slice(),
+    };
+    this._session._lastTaskAgentRecord = plain;
+    const lines = [];
+    lines.push(finalText.trim() || 'The sub-agent finished without writing a report.');
+    if (stuck) lines.push(`\n[The sub-agent was stopped because ${stuck}.]`);
+    if (ranOut) lines.push(`\n[The sub-agent used its whole step budget (${steps}) and may not have finished. Check what it did, then finish the rest yourself or delegate it again with a narrower task.]`);
+    lines.push('\n[Sub-agent record — what it actually did, from its tool results, not its own claims:]');
+    lines.push('Files changed: ' + (plain.touched.length ? plain.touched.map(([p, k]) => `${p} (${k})`).join(', ') : 'none'));
+    if (plain.deleted.length) lines.push('Files deleted: ' + plain.deleted.join(', '));
+    lines.push('Commands run: ' + (plain.commands.length ? plain.commands.map(c => `${c.cmd}${c.exit != null ? ` (exit ${c.exit})` : ''}`).join('; ') : 'none'));
+    lines.push(`Tool calls: ${used}. Check its work before you report it as done.`);
+    post({ type: 'systemNotice', text: `Sub-agent finished: ${plain.touched.length} file${plain.touched.length === 1 ? '' : 's'} changed, ${plain.commands.length} command${plain.commands.length === 1 ? '' : 's'} run.` });
+    return lines.join('\n');
+  }
+
   // Web search backends lives in src/web-search.js, mixed into this
   // prototype at the bottom of the file — still methods on this class, so
   // every call site is unchanged.
@@ -8019,14 +8842,15 @@ ${task.trim()}`;
       targetPath = picked.fsPath;
     }
 
-    if (this._editsAutoApproved()) {
+    if (this._editsAutoApproved(targetPath)) {
       await this.writeWholeFile(targetPath, code);
       return;
     }
 
     const existingText = await this.readFileText(targetPath) || '';
     const id = this.generateId();
-    this.view?.webview.postMessage({ type: 'pendingDiff', id, path: providedPath || targetPath, oldText: existingText, newText: code });
+    this.view?.webview.postMessage({ type: 'pendingDiff', id, path: providedPath || targetPath, oldText: existingText, newText: code,
+      warning: runsOnItsOwnWarning(targetPath) || undefined });
     return new Promise((resolve) => {
       this.pendingApprovals.set(id, { resolve, filePath: targetPath, search: '', replace: '', newText: code });
       this.sendPendingApprovalsUpdate();
@@ -8062,21 +8886,35 @@ ${task.trim()}`;
 
   // One-shot, non-streaming completion through the ACTIVE provider (not just Ollama).
   // Chunks are swallowed via a no-op onChunk so nothing leaks into the chat webview.
-  async _completeOnce(host, model, messages) {
+  // opts.noTools sends no tool list at all, for a call that must answer in text
+  // (the /goal verifier); opts.signal chains a caller's Stop into the call;
+  // opts.onUsage receives the call's token counts, for a caller that bills them;
+  // opts.quiet keeps its reasoning out of the chat, and opts.thinkingLevel runs
+  // it at that level rather than the turn's (see callOpts in llm.js).
+  async _completeOnce(host, model, messages, { noTools = false, signal = null, timeoutMs = 60000, onUsage = null, quiet = false, thinkingLevel = '' } = {}) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 60000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const onAbort = () => ctrl.abort();
+    if (signal) {
+      if (signal.aborted) ctrl.abort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
     try {
-      const { text } = await streamAssistant(this, host, model, messages, 0.2, ctrl.signal, () => {});
+      const { text, tokenCounts } = await streamAssistant(this, host, model, messages, 0.2, ctrl.signal, () => {}, null, noTools ? [] : null,
+        { quiet, thinkingLevel });
+      if (onUsage && tokenCounts) onUsage(tokenCounts);
       // Reasoning models may wrap deliberation in <think> tags — strip them.
       return (text || '').replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '').trim();
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
   async generateCommit() {
     const root = this.projectRoot || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!root) { vscode.window.showErrorMessage('Navy: No project root detected.'); return; }
+    if (!workspaceIsTrusted()) { vscode.window.showWarningMessage('Navy: git does not run in an untrusted workspace. Trust the folder to generate a commit message.'); return; }
 
     const diff = await this.runGit(['diff', '--staged']);
     if (!diff || diff.trim() === '') {
@@ -8120,6 +8958,7 @@ ${task.trim()}`;
   async generatePRDescription() {
     const root = this.projectRoot || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!root) { vscode.window.showErrorMessage('Navy: No project root detected.'); return; }
+    if (!workspaceIsTrusted()) { vscode.window.showWarningMessage('Navy: git does not run in an untrusted workspace. Trust the folder to generate a PR description.'); return; }
 
     const [log, diff] = await Promise.all([
       this.runGit(['log', 'main..HEAD', '--oneline']).catch(() => this.runGit(['log', 'master..HEAD', '--oneline'])),
@@ -8480,6 +9319,7 @@ class SupplyChainScanMethods {
     const changed = new Set();
     try {
       const out = await this.runGit(['status', '--porcelain']);
+      if (/^Refused:/.test(String(out))) return changed;   // untrusted: git does not run
       for (const line of String(out || '').split(/\r?\n/)) {
         const rel = line.slice(3).trim();
         if (rel) changed.add(rel.replace(/\\/g, '/'));
@@ -8509,6 +9349,7 @@ class SupplyChainScanMethods {
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }
       catch { return; }
       for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;   // a link can point outside the project
         if (capped) return;
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
@@ -8625,8 +9466,10 @@ mixinPrototype(NavyCoderViewProvider.prototype, PLAN_METHODS);
 mixinPrototype(NavyCoderViewProvider.prototype, QuestionMethods.prototype);
 mixinPrototype(NavyCoderViewProvider.prototype, SupplyChainScanMethods.prototype);
 Object.assign(NavyCoderViewProvider.prototype, SLASH_COMMAND_METHODS);
-Object.assign(NavyCoderViewProvider.prototype, REVERSE_ENGINEER_METHODS);
+Object.assign(NavyCoderViewProvider.prototype, SPECIALIST_METHODS);
 Object.assign(NavyCoderViewProvider.prototype, SKILL_METHODS);
+Object.assign(NavyCoderViewProvider.prototype, GOAL_METHODS);
+Object.assign(NavyCoderViewProvider.prototype, AUTO_COMPACT_METHODS);
 
 function deactivate() {}
 

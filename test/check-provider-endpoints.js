@@ -27,7 +27,7 @@ const { openAiCompatBase, providerDisplayName, OLLAMA_CLOUD_HOST } = require('..
 // Local/user-supplied endpoints are deliberately absent: lmstudio and ollama
 // point at localhost, and custom is whatever the user typed.
 const PROVIDERS = ['openai', 'deepseek', 'gemini', 'xai', 'zai', 'groq', 'openrouter',
-                   'moonshot', 'qwen', 'minimax', 'mimo'];
+                   'moonshot', 'qwen', 'minimax', 'mimo', 'deepinfra', 'opencode', 'opencode-go'];
 
 // Not OpenAI-compatible, so they don't come from openAiCompatBase — checked
 // here anyway because they are just as capable of moving.

@@ -133,8 +133,13 @@ function recordTranscriptCard(session, message) {
       const record = {
         kind: 'question', status: 'pending',
         question: String(message.question || '').slice(0, APPROVAL_TEXT_MAX),
-        options: (message.options || []).slice(0, 4),
+        options: (message.options || []).slice(0, 6),
       };
+      // A form: the questions already arrive normalized and bounded by
+      // questions.js, and the answer that settles it arrives masked.
+      if (Array.isArray(message.questions) && message.questions.length) {
+        record.questions = message.questions.slice(0, 5);
+      }
       log.push(record);
       if (message.id && ids) ids.set(message.id, record);
       return;

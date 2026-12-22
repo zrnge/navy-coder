@@ -1654,6 +1654,424 @@ function questionCardSuite() {
   w.close();
 }
 
+// ── Asking for what only the person has, several things at once ──────────
+// A form: typed answers (a URL, a key), likely values one click away, choices
+// that take several picks, and one Send for all of it.
+function questionFormSuite() {
+  console.log('\nquestion forms:');
+  const click = (w, el) => el.dispatchEvent(new w.window.Event('click'));
+  const typeInto = (w, el, text) => { el.value = text; el.dispatchEvent(new w.window.Event('input')); };
+
+  // One fact only the person has: a box, not buttons.
+  const single = {
+    type: 'pendingQuestion', id: 'f1', question: 'Which URL is the app on?', options: [],
+    questions: [{ question: 'Which URL is the app on?', input: { kind: 'url', placeholder: 'http://localhost:3000', suggestions: ['http://localhost:3000', 'http://localhost:5173'] } }],
+  };
+  let w = run([{ type: 'start' }, single]);
+  const box = w.document.querySelector('.question-card .question-input');
+  check('a question with no options is drawn as a box to type in', box !== null && box.type === 'url', box?.type);
+  check('...with the example as its placeholder', box?.placeholder === 'http://localhost:3000');
+  check('...and the question not repeated above its own box', w.document.querySelector('.question-item-label') === null);
+  const send = w.document.querySelector('.question-send');
+  check('...and Answer waits until there is something to send', send.disabled === true);
+  const chips = [...w.document.querySelectorAll('.question-suggestion')];
+  check('likely values are one click away', chips.length === 2 && chips[1].textContent === 'http://localhost:5173');
+  click(w, chips[1]);
+  check('...and a click fills the box rather than sending it', box.value === 'http://localhost:5173' && !w.sent.some(m => m.type === 'answerQuestion'));
+  check('...which makes Answer ready', send.disabled === false);
+  box.dispatchEvent(new w.window.KeyboardEvent('keydown', { key: 'Enter' }));
+  const sent1 = w.sent.find(m => m.type === 'answerQuestion');
+  check('Enter sends it, as the answer to that one question',
+    sent1 && sent1.id === 'f1' && sent1.answer.answers[0].text === 'http://localhost:5173', JSON.stringify(w.sent));
+  check('...and the card settles on it', /localhost:5173/.test(w.document.querySelector('.question-summary')?.textContent || '')
+    && w.document.querySelector('.question-items') === null);
+  w.close();
+
+  // Several things at once: a secret, a multiple choice, an optional note.
+  const form = {
+    type: 'pendingQuestion', id: 'f2', question: 'To set up the deploy', options: [],
+    questions: [
+      { question: 'API key', input: { kind: 'secret' } },
+      { question: 'Which environments?', options: [{ label: 'staging' }, { label: 'production' }, { label: 'preview' }], multiple: true },
+      { question: 'Anything else?', input: { kind: 'long' }, optional: true },
+    ],
+  };
+  w = run([{ type: 'start' }, form]);
+  const items = [...w.document.querySelectorAll('.question-item')];
+  check('several questions share one card', w.document.querySelectorAll('.question-card').length === 1 && items.length === 3);
+  const secret = items[0].querySelector('.question-input');
+  check('a secret is typed into a masked box', secret?.type === 'password');
+  check('...that can be shown while typing', Boolean(items[0].querySelector('.question-reveal')));
+  check('a long answer gets a multi-line box', items[2].querySelector('textarea.question-input') !== null);
+  check('an optional question says so', /optional/i.test(items[2].querySelector('.question-item-label')?.textContent || ''));
+  const sendAll = w.document.querySelector('.question-send');
+  check('Send waits for every question that is not optional', sendAll.disabled === true);
+  typeInto(w, secret, 'sk-test-1234567890');
+  const envs = [...items[1].querySelectorAll('.question-option')];
+  click(w, envs[0]);
+  click(w, envs[2]);
+  check('several choices can be picked', envs[0].classList.contains('selected') && envs[2].classList.contains('selected') && !envs[1].classList.contains('selected'));
+  check('...and picking them does not send the card', !w.sent.some(m => m.type === 'answerQuestion'));
+  check('...the optional one may stay blank', sendAll.disabled === false);
+  click(w, sendAll);
+  const sent2 = w.sent.find(m => m.type === 'answerQuestion');
+  check('Send answers every question together, in order',
+    sent2 && sent2.answer.answers.length === 3 && sent2.answer.answers[0].text === 'sk-test-1234567890'
+    && JSON.stringify(sent2.answer.answers[1].labels) === '["staging","preview"]' && Object.keys(sent2.answer.answers[2]).length === 0,
+    JSON.stringify(sent2));
+  const summary = w.document.querySelector('.question-summary')?.textContent || '';
+  check('the settled card never shows the secret, even before the extension confirms',
+    !/sk-test/.test(w.document.querySelector('.question-card').textContent) && /••••••/.test(summary), summary);
+  check('...and shows the rest of what was answered', /staging, preview/.test(summary) && /left blank/.test(summary));
+  click(w, sendAll);
+  check('...and cannot be sent twice', w.sent.filter(m => m.type === 'answerQuestion').length === 1);
+  w.close();
+
+  // A single choice among several questions waits for Send; Skip answers nothing.
+  w = run([{ type: 'start' }, {
+    type: 'pendingQuestion', id: 'f3', question: 'Two things', options: [],
+    questions: [
+      { question: 'Which DB?', options: [{ label: 'Postgres' }, { label: 'SQLite' }] },
+      { question: 'Port?', input: { kind: 'number' } },
+    ],
+  }]);
+  const dbs = [...w.document.querySelectorAll('.question-option')];
+  click(w, dbs[1]);
+  check('in a form, a single choice waits for Send instead of answering on the click', !w.sent.some(m => m.type === 'answerQuestion'));
+  const other = w.document.querySelectorAll('.question-item')[0].querySelector('.question-input');
+  typeInto(w, other, 'MySQL');
+  check('typing "something else" replaces the pick', !dbs[1].classList.contains('selected'));
+  click(w, w.document.querySelector('.question-skip'));
+  check('Skip answers nothing, so Navy decides for itself',
+    w.sent.some(m => m.type === 'answerQuestion' && m.id === 'f3' && m.answer === null)
+    && /No answer/.test(w.document.querySelector('.question-status')?.textContent || ''));
+  w.close();
+
+  // The extension's masked answer, and a reopened chat.
+  w = run([{
+    type: 'restore',
+    messages: [
+      { role: 'user', text: 'deploy it' },
+      { role: 'assistant', text: 'Deployed.', cards: [{
+        kind: 'question', status: 'answered', question: 'To set up the deploy', options: [],
+        questions: form.questions, answer: { answers: [{ text: '••••••' }, { labels: ['staging'] }, {}] },
+      }] },
+    ],
+  }]);
+  const restored = w.document.querySelector('.question-card');
+  check('a reopened chat shows the form and its answers, settled',
+    /API key/.test(restored?.textContent || '') && /staging/.test(restored?.textContent || '')
+    && restored.querySelector('.question-input') === null && restored.querySelector('.question-send') === null,
+    restored?.textContent);
+  w.close();
+}
+
+// ── /goal ─────────────────────────────────────────────────────────────
+// The command goes to the extension, which owns the loop; the panel draws the
+// goal bar from goalUpdate and each check, in the turn, from goalCheck.
+function goalSuite() {
+  console.log('\n/goal: command, goal bar and check cards:');
+  const type = (w, text) => {
+    const input = w.document.querySelector('#prompt');
+    input.value = text;
+    input.selectionStart = text.length;
+    input.dispatchEvent(new w.window.Event('input'));
+    return input;
+  };
+  const submit = (w) => w.document.querySelector('#chatForm')
+    .dispatchEvent(new w.window.Event('submit', { bubbles: true, cancelable: true }));
+
+  let w = createWebview();
+  type(w, '/goal all tests pass --check "npm test"');
+  submit(w);
+  const sent = w.sent.find(m => m.type === 'runGoal');
+  check('/goal goes to the extension with everything after it',
+    sent && sent.arg === 'all tests pass --check "npm test"' && /^q\d+_/.test(sent.queueId || '')
+    && !w.sent.some(m => m.type === 'ask'), JSON.stringify(w.sent));
+  check('...drawing no message until the extension accepts it',
+    w.document.querySelectorAll('.message.user').length === 0);
+  check('...and the composer is cleared', w.document.querySelector('#prompt').value === '');
+  w.close();
+
+  w = createWebview();
+  type(w, '/goal');
+  submit(w);
+  check('bare /goal still goes to the extension (it reports the goal)',
+    w.sent.some(m => m.type === 'runGoal' && m.arg === ''));
+  w.close();
+
+  // What a message carries, a goal carries: "/goal fix this file" needs the
+  // file, and an attachment belongs to the goal it was attached to.
+  w = createWebview();
+  w.document.querySelector('#includeContext').checked = false;
+  type(w, '/goal tidy it');
+  submit(w);
+  const withCtx = w.sent.find(m => m.type === 'runGoal');
+  check('/goal sends the Context checkbox, the model and the attachments like a message does',
+    withCtx && withCtx.includeContext === false && 'model' in withCtx && Array.isArray(withCtx.attachedFiles)
+    && Array.isArray(withCtx.images) && typeof withCtx.attachedText === 'string', JSON.stringify(withCtx));
+  w.close();
+
+  w = createWebview();
+  type(w, '/go');
+  const item = [...w.document.querySelectorAll('#slashDropdown .slash-item')].find(i => i.dataset.cmd === '/goal');
+  check('/goal is in the command menu, with its own icon', Boolean(item) && Boolean(item.querySelector('use[href="#i-goal"]')));
+  item?.dispatchEvent(new w.window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  check('picking it seeds /goal and waits for the goal to be typed',
+    w.document.querySelector('#prompt').value === '/goal ' && !w.sent.some(m => m.type === 'runGoal'));
+  check('the goal icon is in the sprite', Boolean(w.document.querySelector('symbol#i-goal')));
+  w.close();
+
+  // The goal bar.
+  w = createWebview();
+  const bar = w.document.querySelector('#goalBar');
+  check('no goal, no bar', bar && bar.hidden);
+  w.post({ type: 'goalUpdate', goal: { text: 'All tests pass', check: 'npm test', status: 'active', label: 'Working', attempts: 2, lastReason: '`npm test` exited with code 1.\nmore detail' } });
+  check('a goal shows the bar, with the goal', !bar.hidden && bar.querySelector('.goal-bar-text').textContent === 'All tests pass');
+  check('...its state and how many checks it has had',
+    bar.querySelector('.goal-bar-status').textContent === 'Working · 2 checks' && bar.dataset.status === 'active');
+  check('...the check command on hover', /Verified by: npm test/.test(bar.querySelector('.goal-bar-text').title));
+  check('...the first line of why the last check said what it said, all of it on hover',
+    bar.querySelector('.goal-bar-reason').textContent === '`npm test` exited with code 1.'
+    && /more detail/.test(bar.querySelector('.goal-bar-reason').title));
+  check('...no Resume while it is being worked on', !bar.querySelector('.goal-bar-resume'));
+  bar.querySelector('.goal-bar-clear').click();
+  check('the clear button clears it', w.sent.some(m => m.type === 'goalAction' && m.action === 'clear'));
+
+  w.post({ type: 'goalUpdate', goal: { text: 'All tests pass', status: 'paused', label: 'Paused', attempts: 3, lastReason: 'Stopped by you.' } });
+  const resume = bar.querySelector('.goal-bar-resume');
+  check('a paused goal offers Resume', Boolean(resume) && bar.dataset.status === 'paused');
+  resume?.click();
+  check('...which resumes it, with the Context checkbox', w.sent.some(m => m.type === 'goalAction' && m.action === 'resume' && m.includeContext === true));
+
+  w.post({ type: 'goalUpdate', goal: { text: 'All tests pass', status: 'active', label: 'Working', attempts: 4, lastReason: '', budget: 2000000, runSpent: 1700000, spend: '1.7M / 2M tok' } });
+  check('the bar shows what the goal has spent against its budget',
+    bar.querySelector('.goal-bar-status').textContent === 'Working · 4 checks · 1.7M / 2M tok');
+  check('...and warns as it nears the budget', bar.querySelector('.goal-bar-status').classList.contains('near-budget'));
+  w.post({ type: 'goalUpdate', goal: { text: 'All tests pass', status: 'active', label: 'Working', attempts: 4, lastReason: '', budget: 0, runSpent: 9e6, spend: '9M tok' } });
+  check('...an unbudgeted goal shows its spend, with nothing to warn about',
+    /9M tok$/.test(bar.querySelector('.goal-bar-status').textContent) && !bar.querySelector('.goal-bar-status').classList.contains('near-budget'));
+
+  w.post({ type: 'goalUpdate', goal: { text: 'All tests pass', status: 'met', label: 'Met', attempts: 1, lastReason: '' } });
+  check('a met goal says so, in the singular, and can be dismissed',
+    bar.querySelector('.goal-bar-status').textContent === 'Met · 1 check' && bar.querySelector('.goal-bar-clear').title === 'Dismiss'
+    && !bar.querySelector('.goal-bar-reason'));
+  // The verifier can be wrong: a met goal can be reopened, with a note.
+  const reopen = bar.querySelector('.goal-bar-reopen');
+  check('a met goal offers Reopen, and nothing to resume', Boolean(reopen) && !bar.querySelector('.goal-bar-resume'));
+  const sentBefore = w.sent.length;
+  reopen?.dispatchEvent(new w.window.Event('click'));
+  const composer = w.document.querySelector('#prompt');
+  check('Reopen starts the command in the composer for you to say what is wrong, and sends nothing yet',
+    composer.value === '/goal reopen ' && w.sent.length === sentBefore, composer.value);
+  composer.value = '';
+  w.post({ type: 'goalUpdate', goal: { text: 'All tests pass', status: 'paused', label: 'Paused', attempts: 3, lastReason: '' } });
+  check('a goal that is not met has no Reopen', !bar.querySelector('.goal-bar-reopen'));
+  w.post({ type: 'goalUpdate', goal: null });
+  check('no goal any more hides the bar', bar.hidden && bar.children.length === 0);
+  w.close();
+
+  // A check, inside the turn where it happened.
+  w = run([
+    { type: 'start' },
+    { type: 'chunk', text: 'Done, a.txt is there.' },
+    { type: 'goalCheck', attempt: 1, met: false, via: 'judge', reason: 'b.txt does not exist yet.' },
+    { type: 'chunk', text: 'Creating b.txt now.' },
+    { type: 'done' },
+  ]);
+  const card = w.document.querySelector('.goal-check');
+  check('a check is drawn as a card inside the turn',
+    Boolean(card) && Boolean(card.closest('.message')) && card.classList.contains('not-met'));
+  check('...saying what it found and who decided',
+    /Goal check 1: not met yet/.test(card?.textContent || '') && /by the verifier/.test(card?.textContent || '')
+    && card.querySelector('.goal-check-reason').textContent === 'b.txt does not exist yet.');
+  const bubbles = [...w.document.querySelectorAll('.message-bubble')];
+  const before = bubbles.find(b => /a\.txt is there/.test(b.textContent));
+  const after = bubbles.find(b => /Creating b\.txt/.test(b.textContent));
+  const follows = (a, b) => Boolean(a && b) && Boolean(a.compareDocumentPosition(b) & w.window.Node.DOCUMENT_POSITION_FOLLOWING);
+  check('...between the attempt it judged and the work that followed it',
+    follows(before, card) && follows(card, after) && before !== after);
+  w.close();
+
+  w = run([
+    { type: 'start' },
+    { type: 'goalCheck', attempt: 4, met: true, via: 'check', reason: '`npm test` exited 0 after the last change.' },
+    { type: 'goalCheck', attempt: 5, met: false, paused: true, via: 'judge', reason: 'Navy could not verify the goal.' },
+    { type: 'done' },
+  ]);
+  // jsdom cannot lay out, so the rules that keep the panel inside its width are
+  // pinned here: a long verdict on the goal bar's one-line reason once made the
+  // grid column 11,000px wide and pushed the transcript and composer off-screen.
+  const css = readSource('media', 'styles.css');
+  const appRule = /\.app\s*\{([^}]*)\}/.exec(css)?.[1] || '';
+  check('css: the app grid has one column that can never outgrow the panel',
+    /grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(appRule), appRule.trim());
+  check('css: nothing on the goal bar can size the panel - its lines truncate',
+    /\.goal-bar\s*>\s*\*\s*\{[^}]*min-width:\s*0/.test(css)
+    && /\.goal-bar-reason\s*\{[^}]*text-overflow:\s*ellipsis/.test(css)
+    && /\.goal-bar-text\s*\{[^}]*text-overflow:\s*ellipsis/.test(css));
+
+  const [met, paused] = [...w.document.querySelectorAll('.goal-check')];
+  check('a met check reads as met, decided by the command',
+    met?.classList.contains('met') && /Goal check 4: met/.test(met.textContent) && /by the check command/.test(met.textContent));
+  check('one that could not be verified says the goal paused',
+    paused?.classList.contains('paused') && /could not be verified - goal paused/.test(paused.textContent));
+  w.close();
+}
+
+// ── Specialist model list ─────────────────────────────────────────────
+// A listing that failed (no key yet, server down) is asked for again, and says
+// why - it used to stick as an empty list until the panel was reloaded.
+function specialistListSuite() {
+  console.log('\nspecialists: the model list retries and explains:');
+  const w = createWebview();
+  w.post({ type: 'settings', settings: { provider: 'openai', specialists: [{ category: 'vision', provider: 'openai', model: 'gpt-x' }] } });
+  const asks = () => w.sent.filter(m => m.type === 'getSpecialistModels' && m.provider === 'openai').length;
+  const first = asks();
+  w.post({ type: 'specialistModels', provider: 'openai', models: [], error: 'HTTP 401: invalid API key' });
+  const input = w.document.querySelector('.specialist-row .spec-model');
+  check('a failed listing says why in the model box', /could not list models \(HTTP 401: invalid API key\)/.test(input?.getAttribute('placeholder') || ''),
+    input?.getAttribute('placeholder'));
+  const sel = w.document.querySelector('.specialist-row .spec-provider');
+  sel.value = 'anthropic';
+  sel.dispatchEvent(new w.window.Event('change'));
+  sel.value = 'openai';
+  sel.dispatchEvent(new w.window.Event('change'));
+  check('...and is asked for again, not kept as an empty answer', first >= 1 && asks() === first + 1, `before=${first} after=${asks()}`);
+  w.post({ type: 'specialistModels', provider: 'openai', models: ['gpt-x', 'gpt-y'] });
+  sel.value = 'anthropic';
+  sel.dispatchEvent(new w.window.Event('change'));
+  sel.value = 'openai';
+  sel.dispatchEvent(new w.window.Event('change'));
+  check('a listing that worked is kept', asks() === first + 1, String(asks()));
+  w.close();
+}
+
+// ── Background process card ───────────────────────────────────────────
+// The dock above the composer shows a running process live, with its Stop.
+// The card in the transcript is one line, its output folded away, so a
+// long-lived dev server or watcher no longer buries the last reply.
+function procCardSuite() {
+  console.log('\nbackground process card: one line, the dock is the live control:');
+  const w = run([
+    { type: 'start' },
+    { type: 'chunk', text: 'Started the watcher.' },
+    { type: 'done' },
+    { type: 'bgProcessOutput', id: 'tsc-watch', chunk: 'Watching for file changes.\n' },
+  ]);
+  const card = w.document.querySelector('.message-bg-process');
+  const details = card?.querySelector('details.bg-proc-log-wrap');
+  check('the PROC card folds its output away by default', Boolean(details) && !details.open);
+  check('...the output is still there to open', /Watching for file changes/.test(details?.querySelector('.bg-process-output')?.textContent || ''));
+  check('...its header still says it is running, with a Stop',
+    /running/.test(card?.querySelector('.bg-task-status')?.textContent || '') && Boolean(card?.querySelector('.bg-proc-stop')));
+  check('the dock shows the same process live, with its own Stop',
+    [...w.document.querySelectorAll('#taskDock .task-dock-row')].some(r => /tsc-watch/.test(r.textContent) && r.querySelector('.task-dock-stop')));
+  w.close();
+}
+
+// ── Goal scope check card ─────────────────────────────────────────────
+function scopeCardSuite() {
+  console.log('\ngoal scope check: the card says why and offers to allow:');
+  const w = run([
+    { type: 'start' },
+    { type: 'pendingCommand', id: 'sc1', command: 'curl https://target.example.com/login', hosts: ['target.example.com'],
+      reason: 'This /goal is about to reach target.example.com - outside this machine.' },
+  ]);
+  const card = w.document.querySelector('.command-card.scope-check');
+  check('a scope check is drawn as its own kind of approval card', Boolean(card) && /Goal scope check/.test(card.textContent));
+  check('...saying why it is asking', /outside this machine/.test(card?.querySelector('.scope-reason')?.textContent || ''));
+  const labels = [...(card?.querySelectorAll('.command-actions button') || [])].map(b => b.textContent.trim());
+  check('...with Once, Allow for this goal and Reject', labels.join('|') === 'Once|Allow for this goal|Reject', labels.join('|'));
+  card.querySelector('.scope-allow').click();
+  check('"Allow for this goal" approves it and asks to allow the hosts',
+    w.sent.some(m => m.type === 'approveCommand' && m.id === 'sc1' && m.allowHosts === true));
+  w.post({ type: 'pendingCommand', id: 'pc2', command: 'npm test' });
+  const plain = w.document.querySelector('.command-card[data-command-id="pc2"]');
+  check('an ordinary command card is unchanged', plain && !plain.classList.contains('scope-check') && !plain.querySelector('.scope-allow'));
+  w.close();
+}
+
+// ── Folding a long turn ───────────────────────────────────────────────
+// One reply of hundreds of steps used to keep every card on the page.
+function foldSuite() {
+  console.log('\nlong turn: earlier steps fold out of the page:');
+  const steps = [{ type: 'start' }];
+  // An approval still waiting, early in the turn: it must never fold away.
+  steps.push({ type: 'pendingCommand', id: 'keep-me', command: 'npm run build' });
+  for (let i = 1; i <= 90; i++) {
+    steps.push({ type: 'chunk', text: `Step ${i} text.` });
+    steps.push({ type: 'toolCall', tool: 'read_file', args: { path: `f${i}.js` }, callId: 'c' + i });
+    steps.push({ type: 'toolResult', tool: 'read_file', result: 'ok', callId: 'c' + i });
+  }
+  steps.push({ type: 'stepProgress', step: 91 });
+  const w = run(steps);
+  const msg = w.document.querySelector('article.message.assistant');
+  const pieces = () => [...msg.children].filter(c => !c.classList.contains('message-header') && !c.classList.contains('earlier-steps'));
+  const holder = msg.querySelector(':scope > .earlier-steps');
+  check('a long turn folds its earlier steps behind one button', Boolean(holder) && /^Show \d+ earlier steps of this turn$/.test(holder.textContent.trim()),
+    holder?.textContent);
+  check('...leaving only the latest steps on the page', pieces().length <= 45, String(pieces().length));
+  check('...the newest step is still there', /Step 90 text/.test(msg.textContent) && !/Step 1 text\./.test(msg.textContent));
+  check('...an approval still waiting is never folded away', Boolean(msg.querySelector('.command-card[data-command-id="keep-me"] .command-actions')));
+  holder.querySelector('button').click();
+  const text = msg.textContent;
+  check('the button puts them all back, in order',
+    !msg.querySelector('.earlier-steps') && /Step 1 text\./.test(text) && text.indexOf('Step 1 text.') < text.indexOf('Step 90 text.'));
+  w.post({ type: 'stepProgress', step: 92 });
+  check('...and a reply you opened is not folded again', !msg.querySelector('.earlier-steps'));
+  w.close();
+
+  // A turn that ends with its steps folded keeps its reply.
+  const w2 = run(steps.concat([{ type: 'done' }]));
+  check('a folded turn survives the end of the turn', Boolean(w2.document.querySelector('article.message.assistant .earlier-steps')));
+  w2.close();
+}
+
+// ── Stop feedback ─────────────────────────────────────────────────────
+function stopFeedbackSuite() {
+  console.log('\nstop: the button answers at once:');
+  const w = run([{ type: 'start' }]);
+  const btn = w.document.querySelector('#sendButton');
+  btn.click();
+  check('pressing Stop sends stop', w.sent.some(m => m.type === 'stop'));
+  check('...says it is stopping straight away', /Stopping/.test(w.document.querySelector('#statusText')?.textContent || ''));
+  check('...and the button takes no second press while it does', btn.classList.contains('stopping'));
+  w.post({ type: 'aborted' });
+  check('once the turn ends the button is back to normal', !btn.classList.contains('stopping') && !btn.classList.contains('stop-mode'));
+  w.close();
+}
+
+// ── Auto-compact note ─────────────────────────────────────────────────
+function autoCompactNoteSuite() {
+  console.log('\nauto-compact: the note in the turn:');
+  let w = run([
+    { type: 'start' },
+    { type: 'chunk', text: 'Reading the files.' },
+    { type: 'autoCompacted', steps: 3, before: 121400, after: 38250, summary: '## Findings\n- a.js exports parse()', mechanical: false },
+    { type: 'chunk', text: 'Now fixing parse.' },
+    { type: 'done' },
+  ]);
+  const note = w.document.querySelector('.compact-auto');
+  check('a compaction is noted inside the turn where it happened',
+    Boolean(note) && Boolean(note.closest('.message')) && note.tagName === 'DETAILS');
+  check('...saying how many steps and roughly how many tokens',
+    note?.querySelector('summary').textContent === 'Context auto-compacted — 3 earlier steps summarised (~121k → ~38.3k tokens)',
+    note?.querySelector('summary').textContent);
+  check('...with the summary the model now works from, folded away',
+    note?.querySelector('.compact-notice-body').textContent === '## Findings\n- a.js exports parse()' && !note.open);
+  const bubbles = [...w.document.querySelectorAll('.message-bubble')];
+  const follows = (a, b) => Boolean(a && b) && Boolean(a.compareDocumentPosition(b) & w.window.Node.DOCUMENT_POSITION_FOLLOWING);
+  check('...between the steps before it and after it',
+    follows(bubbles.find(b => /Reading the files/.test(b.textContent)), note) && follows(note, bubbles.find(b => /Now fixing parse/.test(b.textContent))));
+  w.close();
+  w = run([{ type: 'start' }, { type: 'autoCompacted', steps: 1, before: 900, after: 400, summary: '- read a.js', mechanical: true }, { type: 'done' }]);
+  check('a step-list fallback says the summary could not be written',
+    /could not be written/.test(w.document.querySelector('.compact-auto .compact-notice-body')?.textContent || '')
+    && /1 earlier step summarised \(~900 → ~400 tokens\)/.test(w.document.querySelector('.compact-auto summary')?.textContent || ''));
+  w.close();
+}
+
 // ── Unfinished turns and seeded commands ──────────────────────────────
 // /playthrough is shown as what was typed, a Continue says it continues, and
 // a turn that ran out of steps says so when the chat is reopened.
@@ -1681,13 +2099,6 @@ function unfinishedTurnSuite() {
 
   // Continue carries on the unfinished turn, and says so - that is what gets
   // a seeded turn its brief back.
-  w = run([{ type: 'start' }, { type: 'done' }, { type: 'capReached', steps: 100 }]);
-  const cont = w.document.querySelector('.continue-btn');
-  cont?.dispatchEvent(new w.window.Event('click'));
-  check('Continue after the step limit is sent as a continuation',
-    w.sent.some(m => m.type === 'ask' && m.continues === true), JSON.stringify(w.sent));
-  w.close();
-
   w = run([{ type: 'start' }, { type: 'done' }, { type: 'errorContinue' }]);
   w.document.querySelector('.continue-btn')?.dispatchEvent(new w.window.Event('click'));
   check('...and so is Continue after a provider error',
@@ -2014,35 +2425,6 @@ function slashCommandSuite() {
       wPlayMenu.document.querySelector('#prompt').value === '/playthrough '
       && !wPlayMenu.sent.some(m => m.type === 'runPlaythrough'));
     wPlayMenu.close();
-
-    // /reverse routes to the reverse-engineering flow. A path MAY ride along;
-    // without one the extension opens a file picker, so bare /reverse must
-    // still fire (unlike /playthrough, the empty case is valid here too).
-    const wRev = createWebview();
-    type(wRev, '/reverse E:\\bin\\app.exe');
-    wRev.document.querySelector('#chatForm').dispatchEvent(new wRev.window.Event('submit', { bubbles: true, cancelable: true }));
-    check('slash: /reverse <path> routes to the reverse flow with the path',
-      wRev.sent.some(m => m.type === 'runReverseEngineer' && m.arg === 'E:\\bin\\app.exe')
-      && !wRev.sent.some(m => m.type === 'ask'),
-      JSON.stringify(wRev.sent.map(m => m.type)));
-    wRev.close();
-
-    const wRevBare = createWebview();
-    type(wRevBare, '/reverse');
-    wRevBare.document.querySelector('#chatForm').dispatchEvent(new wRevBare.window.Event('submit', { bubbles: true, cancelable: true }));
-    check('slash: bare /reverse still fires (the extension opens a file picker)',
-      wRevBare.sent.some(m => m.type === 'runReverseEngineer' && (m.arg === '' || m.arg == null)));
-    wRevBare.close();
-
-    const wRevMenu = createWebview();
-    type(wRevMenu, '/rever');
-    const revItem = [...wRevMenu.document.querySelectorAll('#slashDropdown .slash-item')].find(i => i.dataset.cmd === '/reverse');
-    check('slash: /reverse appears in the menu', Boolean(revItem));
-    revItem.dispatchEvent(new wRevMenu.window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-    check('slash: picking /reverse seeds the sentinel and does not fire yet',
-      wRevMenu.document.querySelector('#prompt').value === '/reverse '
-      && !wRevMenu.sent.some(m => m.type === 'runReverseEngineer'));
-    wRevMenu.close();
   }
 
   // ── Live transcript trimming ──────────────────────────────────────────────
@@ -2390,7 +2772,7 @@ function settingsPanelSuite() {
   const d = w.document;
 
   const sections = [...d.querySelectorAll('#settingsForm .setting-section')];
-  check('three sections', sections.length === 3, `got ${sections.length}`);
+  check('four sections', sections.length === 4, `got ${sections.length}`);
 
   const layout = sections.map(s => [
     s.querySelector('legend')?.textContent.trim(),
@@ -2404,12 +2786,12 @@ function settingsPanelSuite() {
     && layout[1][1].join() === 'settingSearchApiKey,settingSpeechVoice,settingSpeechRate');
   check('behaviour section holds the model controls',
     layout[2]?.[0] === 'Behaviour'
-    && layout[2][1].join() === 'settingTemperature,settingMaxIter,settingEditFormat,settingSystemPrompt');
+    && layout[2][1].join() === 'settingTemperature,settingEditFormat,settingSystemPrompt');
 
   // Every control the save handler reads must still exist somewhere in the form
   // — this is the check that a lost field would fail.
   for (const id of ['settingProvider', 'settingOllamaMode', 'settingHost', 'settingApiBase',
-    'settingApiKey', 'settingSearchApiKey', 'settingTemperature', 'settingMaxIter',
+    'settingApiKey', 'settingSearchApiKey', 'settingTemperature',
     'settingEditFormat', 'settingSpeechVoice', 'settingSpeechRate', 'settingSystemPrompt']) {
     check(`#${id} survives the regrouping`, !!d.querySelector('#' + id));
   }
@@ -2423,7 +2805,66 @@ function settingsPanelSuite() {
   check('the VS Code Settings link posts openVsSettings',
     w.sent.some(m => m.type === 'openVsSettings'));
 
+  // ── Specialists rule-builder ──────────────────────────────────────────────
+  // Settings arrive with one configured specialist → it renders as a row, and
+  // the row asks the extension for that provider's models.
+  w.sent.length = 0;
+  w.post({ type: 'settings', settings: { provider: 'ollama', specialists: [
+    { category: 'vision', provider: 'gemini', model: 'gemini-3-pro' },
+  ] } });
+  let rows = [...d.querySelectorAll('#specialistRows .specialist-row')];
+  check('specialist UI: a configured rule renders as a row', rows.length === 1);
+  check('specialist UI: the row shows its category and provider',
+    rows[0].querySelector('.spec-category').value === 'vision' && rows[0].querySelector('.spec-provider').value === 'gemini');
+  check('specialist UI: the row asks the extension for that provider\'s models',
+    w.sent.some(m => m.type === 'getSpecialistModels' && m.provider === 'gemini'));
+  // Before models arrive the model control is a text box carrying the saved name.
+  check('specialist UI: the saved model shows even before the list loads',
+    rows[0].querySelector('.spec-model').value === 'gemini-3-pro');
+
+  // Models arrive → the control becomes a <select> including the saved model.
+  w.post({ type: 'specialistModels', provider: 'gemini', models: ['gemini-3-pro', 'gemini-3-flash'] });
+  const modelCtl = rows[0].querySelector('.spec-model');
+  check('specialist UI: the model control fills from the fetched list',
+    modelCtl.tagName === 'SELECT' && [...modelCtl.options].some(o => o.value === 'gemini-3-flash') && modelCtl.value === 'gemini-3-pro');
+
+  // Add a second specialist, fill it, and save → both ride in the payload.
+  d.querySelector('#addSpecialistBtn').click();
+  rows = [...d.querySelectorAll('#specialistRows .specialist-row')];
+  check('specialist UI: + adds a blank row', rows.length === 2);
+  rows[1].querySelector('.spec-category').value = 'audio';
+  rows[1].querySelector('.spec-provider').value = 'openai';
+  w.post({ type: 'specialistModels', provider: 'openai', models: ['gpt-4o-audio'] });
+  rows[1].dataset.model = 'gpt-4o-audio';
+  paintIfPossible(rows[1]); // re-render so the select reflects the chosen model
+  w.sent.length = 0;
+  d.querySelector('#settingsForm').dispatchEvent(new w.window.Event('submit', { bubbles: true, cancelable: true }));
+  const saved = w.sent.find(m => m.type === 'saveSettings');
+  check('specialist UI: save carries every complete rule',
+    saved && JSON.stringify(saved.settings.specialists) === JSON.stringify([
+      { category: 'vision', provider: 'gemini', model: 'gemini-3-pro' },
+      { category: 'audio', provider: 'openai', model: 'gpt-4o-audio' },
+    ]), JSON.stringify(saved?.settings?.specialists));
+
+  // Removing a row drops it from the next save.
+  w.post({ type: 'settings', settings: { provider: 'ollama', specialists: [
+    { category: 'vision', provider: 'gemini', model: 'gemini-3-pro' },
+  ] } });
+  d.querySelector('#specialistRows .spec-remove').click();
+  check('specialist UI: × removes the row', d.querySelectorAll('#specialistRows .specialist-row').length === 0);
+  w.sent.length = 0;
+  d.querySelector('#settingsForm').dispatchEvent(new w.window.Event('submit', { bubbles: true, cancelable: true }));
+  check('specialist UI: a removed rule is gone from the save',
+    w.sent.find(m => m.type === 'saveSettings')?.settings.specialists.length === 0);
+
   w.close();
+
+  // Helper: force a model control repaint in the jsdom row (the change event the
+  // real UI relies on is wired, but we set .value directly here).
+  function paintIfPossible(row) {
+    const sel = row.querySelector('.spec-model');
+    if (sel && sel.tagName === 'SELECT') { sel.value = row.dataset.model; }
+  }
 }
 
 // ── No-models state ─────────────────────────────────────────────────────────
@@ -4278,7 +4719,15 @@ speechSuite();
 diffSuite();
 screenshotCardSuite();
 questionCardSuite();
+questionFormSuite();
 unfinishedTurnSuite();
+goalSuite();
+autoCompactNoteSuite();
+specialistListSuite();
+procCardSuite();
+stopFeedbackSuite();
+scopeCardSuite();
+foldSuite();
 
 // Shut every jsdom window still open before reporting. main.js arms a 250ms
 // self-watchdog interval in each one, so a window a test forgot to close keeps

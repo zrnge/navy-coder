@@ -3,7 +3,8 @@ const {
 } = require('./harness.js');
 const {
   normalizeQuestion, answerText, MAX_OPTIONS, LABEL_MAX, QUESTION_MAX,
-  NO_PANEL, ALREADY_ASKING,
+  NO_PANEL, ALREADY_ASKING, formAnswerText, maskAnswer, secretValues, scrubSecrets,
+  MAX_QUESTIONS, MAX_SUGGESTIONS, SECRET_MASK,
 } = require('../src/questions.js');
 const { recordTranscriptCard, beginTurnCards } = require('../src/transcript-cards.js');
 const { TOOLS, TOOLS_API, TOOL_PROMPT } = require('../src/providers/tools.js');
@@ -15,8 +16,8 @@ async function askUserSuite() {
   console.log('\nasking the user when the request is ambiguous:');
 
   // ── What counts as a question ──────────────────────────────────────────────
-  check('a question with no options is not a question',
-    /2 to 4 distinct options/.test(normalizeQuestion({ question: 'which?', options: [{ label: 'a' }] }).error || ''));
+  check('a single option is not a choice',
+    /2 to 6 distinct options/.test(normalizeQuestion({ question: 'which?', options: [{ label: 'a' }] }).error || ''));
   check('...and neither is one with no text',
     /needs a question/.test(normalizeQuestion({ question: '  ', options: [{ label: 'a' }, { label: 'b' }] }).error || ''));
   check('the same option twice is one option, so two of them is not a choice',
@@ -24,9 +25,9 @@ async function askUserSuite() {
 
   const many = normalizeQuestion({
     question: 'Which one?',
-    options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }, { label: 'D' }, { label: 'E' }],
+    options: ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].map(label => ({ label })),
   });
-  check('a card holds at most four options', many.options.length === MAX_OPTIONS);
+  check('a card holds at most six options', MAX_OPTIONS === 6 && many.options.length === MAX_OPTIONS);
 
   const plain = normalizeQuestion({ question: 'Which one?', options: ['First', 'Second'] });
   check('a model that sends plain strings means the same thing',
@@ -45,6 +46,60 @@ async function askUserSuite() {
   });
   check('only one option can be the recommendation, or the badge says nothing',
     two.options.filter(o => o.recommended).length === 1);
+
+  // ── Asking for what only the person has ────────────────────────────────────
+  const typed = normalizeQuestion({ question: 'Your staging URL?' });
+  check('a question with no options asks for a typed answer instead of failing',
+    !typed.error && typed.questions?.length === 1 && typed.questions[0].input?.kind === 'text', JSON.stringify(typed));
+  const url = normalizeQuestion({ question: 'Where is it?', input: { kind: 'url', placeholder: 'http://localhost:3000', suggestions: ['http://localhost:3000', 'http://localhost:3000', '', 'http://localhost:5173'] } });
+  check('...of the kind asked for, with its example and its likely values (deduplicated)',
+    url.questions[0].input.kind === 'url' && url.questions[0].input.placeholder === 'http://localhost:3000'
+    && JSON.stringify(url.questions[0].input.suggestions) === '["http://localhost:3000","http://localhost:5173"]', JSON.stringify(url));
+  const bad = normalizeQuestion({ question: 'q', input: { kind: 'telepathy' } });
+  check('an unknown kind of input is plain text', bad.questions[0].input.kind === 'text');
+  const key = normalizeQuestion({ question: 'API key?', input: { kind: 'secret', suggestions: ['sk-guess'] } });
+  check('a secret never carries suggestions - a guessed key in the chat is a leaked one',
+    key.questions[0].input.kind === 'secret' && !(key.questions[0].input.suggestions || []).length);
+  const many6 = normalizeQuestion({ question: 'Many', input: { suggestions: Array.from({ length: 10 }, (_, i) => 'v' + i) } });
+  check('suggestions are bounded', many6.questions[0].input.suggestions.length === MAX_SUGGESTIONS);
+  check('a classic choice keeps its classic shape (old chats and the checkpoint rely on it)',
+    !('questions' in normalizeQuestion({ question: 'Which?', options: ['A', 'B'] })));
+
+  const formQ = normalizeQuestion({
+    question: 'Deploy setup',
+    questions: [
+      { question: 'API key', input: { kind: 'secret' } },
+      { question: 'Which environments?', options: ['staging', 'production'], multiple: true },
+      { question: 'Notes', optional: true },
+      ...Array.from({ length: 6 }, (_, i) => ({ question: 'extra ' + i })),
+    ],
+  });
+  check('several questions become one form, bounded',
+    !formQ.error && formQ.questions.length === MAX_QUESTIONS && formQ.question === 'Deploy setup', JSON.stringify(formQ));
+  check('...each keeping what it is: a secret, several picks, an optional one',
+    formQ.questions[0].input.kind === 'secret' && formQ.questions[1].multiple === true
+    && formQ.questions[1].options.length === 2 && formQ.questions[2].optional === true);
+  check('a form whose choice has one option is refused with the reason',
+    /2 to 6/.test(normalizeQuestion({ question: 't', questions: [{ question: 'x', options: ['only'] }] }).error || ''));
+
+  const formAnswer = { answers: [{ text: 'sk-live-abcdef123456' }, { labels: ['staging', 'production'] }, {}] };
+  const forModel = formAnswerText(formAnswer.answers, formQ.questions.slice(0, 3));
+  check('the model reads every answer, numbered with its question',
+    /1\. API key -> gave a secret/.test(forModel) && /sk-live-abcdef123456/.test(forModel)
+    && /2\. Which environments\? -> chose "staging", "production"/.test(forModel) && /3\. Notes -> \(left blank\)/.test(forModel), forModel);
+  check('...and is told never to repeat the secret', /never repeat it/.test(forModel));
+  const forChat = formAnswerText(formAnswer.answers, formQ.questions.slice(0, 3), true);
+  check('the chat\'s copy of it masks the secret', !/sk-live/.test(forChat) && forChat.includes(SECRET_MASK));
+  const masked = maskAnswer(formAnswer, formQ.questions.slice(0, 3));
+  check('the answer the chat saves is masked too, and the original untouched',
+    masked.answers[0].text === SECRET_MASK && formAnswer.answers[0].text === 'sk-live-abcdef123456'
+    && masked.answers[1].labels.length === 2);
+  const values = secretValues(formAnswer, formQ.questions.slice(0, 3));
+  check('the secret values can be listed, for anything that re-shows the turn', JSON.stringify(values) === '["sk-live-abcdef123456"]');
+  check('...and scrubbed from it', scrubSecrets('ran curl -H "key: sk-live-abcdef123456" and sk-live-abcdef123456 again', values)
+    === `ran curl -H "key: ${SECRET_MASK}" and ${SECRET_MASK} again`);
+  check('...but a secret too short to be one is not used to scrub ordinary words',
+    secretValues({ answers: [{ text: 'ab' }] }, [{ question: 'pin', input: { kind: 'secret' } }]).length === 0);
 
   // ── What the model reads back ──────────────────────────────────────────────
   check('a chosen option comes back as the choice, with its reason',
@@ -134,6 +189,37 @@ async function askUserSuite() {
     await asking4;
     check('a closing panel cancels it too', /No answer/.test(closedResult));
 
+    // A form with a secret: the model gets the value, nothing else does.
+    posted.length = 0;
+    let formResult = null;
+    const asking5 = provider.toolAskUser({
+      question: 'Deploy setup',
+      questions: [{ question: 'API key', input: { kind: 'secret' } }, { question: 'Region', options: ['eu', 'us'] }],
+    }).then(r => { formResult = r; });
+    await new Promise(r => setImmediate(r));
+    const formAsk = posted.find(m => m.type === 'pendingQuestion');
+    check('a form reaches the panel with its questions', formAsk?.questions?.length === 2 && formAsk.questions[0].input.kind === 'secret', JSON.stringify(formAsk));
+    onMessage({ type: 'answerQuestion', id: formAsk.id, answer: { answers: [{ text: 'tok_9f8e7d6c5b4a' }, { label: 'eu' }] } });
+    await asking5;
+    check('the model gets the secret in the tool result',
+      formResult && typeof formResult === 'object' && /tok_9f8e7d6c5b4a/.test(formResult.text) && /chose "eu"/.test(formResult.text), JSON.stringify(formResult));
+    check('...while what the chat shows of that result is masked',
+      !/tok_9f8e7d6c5b4a/.test(formResult.__display) && formResult.__display.includes(SECRET_MASK));
+    const settledMsg = posted.find(m => m.type === 'questionResolved');
+    check('...and the card is settled with the mask, not the value',
+      settledMsg && !JSON.stringify(settledMsg).includes('tok_9f8e7d6c5b4a') && settledMsg.answer.answers[0].text === SECRET_MASK, JSON.stringify(settledMsg));
+    check('...and the session remembers the value, so a compaction can scrub it',
+      (provider._session.secretValues || []).includes('tok_9f8e7d6c5b4a'));
+
+    // A form without a secret is plain text, as before.
+    posted.length = 0;
+    let plainForm = null;
+    const asking6 = provider.toolAskUser({ question: 'Port?', input: { kind: 'number', suggestions: ['3000'] } }).then(r => { plainForm = r; });
+    await new Promise(r => setImmediate(r));
+    onMessage({ type: 'answerQuestion', id: posted.find(m => m.type === 'pendingQuestion').id, answer: { answers: [{ text: '8080' }] } });
+    await asking6;
+    check('a typed answer with nothing to hide comes back as plain text', typeof plainForm === 'string' && /Port\? -> "8080"/.test(plainForm), String(plainForm));
+
     // ── Through a real turn: the model asks, the person answers, it carries on
     ctrl.config.approvalMode = 'auto-approve';
     global.fetch = queueOllamaFetch([
@@ -155,6 +241,29 @@ async function askUserSuite() {
     const card = (saved.cards || []).find(c => c.kind === 'question');
     check('...settled, with what was chosen, so a reopened chat still shows it',
       card.status === 'answered' && card.answer.label === 'The CLI one' && card.options.length === 2, JSON.stringify(card));
+
+    // A secret through a real turn: the next request carries it, the chat and
+    // the saved chat never do.
+    const requests = [];
+    global.fetch = queueOllamaFetch([
+      { toolCalls: [{ name: 'ask_user', args: { question: 'Deploy setup', questions: [{ question: 'API key', input: { kind: 'secret' } }, { question: 'Region', options: ['eu', 'us'] }] } }] },
+      { text: 'Deployed to eu.' },
+    ], requests);
+    posted.length = 0;
+    const turn2 = provider.askNavy('deploy it', false, null, [], []);
+    for (let i = 0; i < 200 && !posted.some(m => m.type === 'pendingQuestion'); i++) await new Promise(r => setTimeout(r, 10));
+    const live2 = posted.find(m => m.type === 'pendingQuestion');
+    onMessage({ type: 'answerQuestion', id: live2.id, answer: { answers: [{ text: 'tok_live_5551234abcd' }, { label: 'eu' }] } });
+    await turn2;
+    check('the model\'s next request carries the secret, so it can use it',
+      requests.length === 2 && JSON.stringify(requests[1]).includes('tok_live_5551234abcd'));
+    check('...the chat never does - not the card, not the tool result',
+      !JSON.stringify(posted).includes('tok_live_5551234abcd'), JSON.stringify(posted.filter(m => /question|toolResult/.test(m.type))));
+    check('...and neither does the saved chat',
+      !JSON.stringify(provider.messages).includes('tok_live_5551234abcd'));
+    const formCard = (provider.messages[provider.messages.length - 1].cards || []).find(c => c.kind === 'question');
+    check('...which keeps the form, its questions and the masked answer',
+      formCard?.questions?.length === 2 && formCard.answer.answers[0].text === SECRET_MASK && formCard.answer.answers[1].label === 'eu', JSON.stringify(formCard));
   } finally {
     global.fetch = realFetch;
     ctrl.config.approvalMode = 'ask-always';
@@ -178,8 +287,13 @@ async function askUserSuite() {
   {
     const tool = TOOLS.find(t => t.name === 'ask_user');
     check('ask_user is declared in TOOLS', Boolean(tool));
-    check('...requiring a question and its options',
-      tool.parameters.required.includes('question') && tool.parameters.required.includes('options'));
+    check('...requiring only a question - options are for choices, an input is for facts only the user has',
+      tool.parameters.required.length === 1 && tool.parameters.required[0] === 'question');
+    check('...with typed inputs, several picks, and several questions in one card',
+      Boolean(tool.parameters.properties.input?.properties?.kind?.enum?.includes('secret'))
+      && Boolean(tool.parameters.properties.multiple) && Boolean(tool.parameters.properties.questions));
+    check('...and the description says to batch what it needs rather than ask one card after another',
+      /ONE card/.test(tool.description) && /secret/.test(tool.description) && /suggestions/.test(tool.description));
     check('...and rides the wire schema', TOOLS_API.some(t => t.function.name === 'ask_user'));
     check('the prompt lists it among the tools', /ask_user/.test(TOOL_PROMPT));
     check('...and says to ask only when the readings really differ',

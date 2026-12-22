@@ -222,20 +222,23 @@ async function approvalScopeSuite() {
     // to commands.js, and a guard that kept looking in one place would have
     // read that as three gates disappearing.
     const allSrc = srcFiles.map(f => fs.readFileSync(f, 'utf8')).join('\n');
-    const editGates = (allSrc.match(/_editsAutoApproved\(\)/g) || []).length;
+    // The file gate takes the paths a change touches (so a file that runs on
+    // its own always asks), so it is matched by its opening parenthesis.
+    const editGates = (allSrc.match(/_editsAutoApproved\(/g) || []).length;
     const cmdGates = (allSrc.match(/_commandsAutoApproved\(\)/g) || []).length;
     // 1 definition + 5 gates (write, delete, rename, rename_symbol, applyCode)
     // + 1 read in the diagnostics report, which states the EFFECTIVE setting
     // and goes through the helper for that reason rather than reading the key.
     check('file gates route through _editsAutoApproved', editGates === 7, 'found ' + editGates);
-    // 1 definition + 6 gates (MCP tools, MCP resource reads, _approveCommand,
-    // run_project, start_process, and the /playthrough browser launch) + the
-    // same diagnostics read. Reading an MCP resource reaches a server the user
-    // configured, so it is gated like every other call to one — it is not a file
-    // read, and the file gate has nothing to say about it. Launching a browser
-    // is execution for the same reason: it spawns a process and grants the model
-    // navigation plus arbitrary in-page JavaScript via browser_evaluate.
-    check('execution gates route through _commandsAutoApproved', cmdGates === 8, 'found ' + cmdGates);
+    // 1 definition + 7 gates (MCP tools, MCP resource reads, _approveCommand,
+    // run_project, start_process, the /playthrough browser launch, and
+    // fetch_url) + the same diagnostics read. Reading an MCP resource reaches a
+    // server the user configured, so it is gated like every other call to one —
+    // it is not a file read, and the file gate has nothing to say about it.
+    // Launching a browser is execution for the same reason: it spawns a process
+    // and grants the model navigation plus arbitrary in-page JavaScript via
+    // browser_evaluate. fetch_url sends whatever is in its URL to that server.
+    check('execution gates route through _commandsAutoApproved', cmdGates === 9, 'found ' + cmdGates);
 
     // ── The manifest must ship the safe default, whatever the file gate says. ──
     const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
@@ -310,12 +313,6 @@ async function settingsDefaultsSuite() {
   check('settings: the suite actually found call sites to compare', compared > 20, 'compared ' + compared);
   check('settings: every code fallback matches the manifest default', mismatches.length === 0,
     '\n      ' + mismatches.join('\n      '));
-
-  // The specific one that was wrong, pinned by name so a regression is legible
-  // rather than just a count going up.
-  const extSrc = fs.readFileSync(path.join(srcDir, 'extension.js'), 'utf8');
-  check('settings: maxToolIterations agrees with the manifest everywhere it is read',
-    !/maxToolIterations', 50\)/.test(extSrc) && declared['navy.maxToolIterations'].default === 100);
 }
 
 // Navy transmits nothing, and that stays true. The cost is that a bug report
@@ -419,6 +416,12 @@ async function diagnosticsSuite() {
     check('eval workflow: skips cleanly when no key is configured', /NAVY_EVAL_API_KEY is not set/.test(wf));
     const evalSrc = fs.readFileSync(path.join(__dirname, '..', 'eval', 'run.js'), 'utf8');
     check('eval harness: supports --fail-on-regression', /--fail-on-regression/.test(evalSrc));
+    // Navy has no step cap any more; the harness keeps its own, so a looping
+    // model is scored on its work (a FAIL) instead of timing out as an ERROR,
+    // which is not counted and would inflate the pass rate.
+    check('eval harness: stops a turn at its own step limit and scores it, not via a removed setting',
+      /m\.type === 'stepProgress' && Number\(m\.step\) > cfg\.maxSteps/.test(evalSrc)
+      && /maxSteps: args\.maxSteps/.test(evalSrc) && !/maxToolIterations:/.test(evalSrc));
     check('eval harness: a missing baseline is not treated as a regression', /baselineMissing/.test(evalSrc));
   } finally {
     ctrl.reset?.();

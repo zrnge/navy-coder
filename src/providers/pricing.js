@@ -93,13 +93,19 @@ function parsePricingOverrides(raw) {
 // Pure (no `this`, no config reads) so it stays directly testable and the
 // caller owns where overrides come from. Returns null when the cost genuinely
 // can't be estimated — the caller must never substitute a guess for that.
-function estimateCost(provider, model, promptTokens, completionTokens, overrides) {
+//
+// `live`, when given, is the {in, out} price the provider itself listed for
+// this exact model (see model-list.js). It beats the table: the table prices a
+// model at its maker's rate, and a gateway (DeepInfra, OpenCode) resells the
+// same model name at its own.
+function estimateCost(provider, model, promptTokens, completionTokens, overrides, live) {
   if (LOCAL_PROVIDERS.has(provider)) return 0;
   const name = model || '';
-  // A user override wins over the built-in table, always: they can see their
-  // own invoice and we cannot.
+  // A user override wins over everything, always: they can see their own
+  // invoice and we cannot.
   const custom = parsePricingOverrides(overrides).find(o => name.toLowerCase().includes(o.match));
-  const entry = custom || MODEL_PRICING.find(p => p.re.test(name));
+  const listed = (live && Number.isFinite(live.in) && Number.isFinite(live.out) && live.in >= 0 && live.out >= 0) ? live : null;
+  const entry = custom || listed || MODEL_PRICING.find(p => p.re.test(name));
   if (!entry) return null;
   return (promptTokens / 1_000_000) * entry.in + (completionTokens / 1_000_000) * entry.out;
 }

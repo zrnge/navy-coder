@@ -67,14 +67,22 @@ console.log('\nliteralReplace:');
 console.log('\nreduced tool tier:');
 {
   const { TOOLS, TOOLS_API, TOOL_PROMPT, TOOLS_API_CORE, TOOL_PROMPT_CORE, CORE_TOOL_NAMES, WITHHELD_TOOLS,
-    RETIRED_TOOLS, TOOLS_API_STANDARD, TOOL_PROMPT_STANDARD } = require('../src/providers/tools.js');
+    RETIRED_TOOLS, DYNAMIC_TOOLS, CONSULT_SPECIALIST_API, TOOLS_API_STANDARD, TOOL_PROMPT_STANDARD } = require('../src/providers/tools.js');
   const allNames = new Set(TOOLS.map(t => t.name));
   check('every core name is a real tool (no typo drift)',
     [...CORE_TOOL_NAMES].every(n => allNames.has(n)),
     [...CORE_TOOL_NAMES].filter(n => !allNames.has(n)).join(', '));
-  check('core + withheld + retired partition the full set',
-    CORE_TOOL_NAMES.size + WITHHELD_TOOLS.length + RETIRED_TOOLS.size === TOOLS.length &&
-    WITHHELD_TOOLS.every(t => !CORE_TOOL_NAMES.has(t.name) && !RETIRED_TOOLS.has(t.name)));
+  check('core + withheld + retired + dynamic partition the full set',
+    CORE_TOOL_NAMES.size + WITHHELD_TOOLS.length + RETIRED_TOOLS.size + DYNAMIC_TOOLS.size === TOOLS.length &&
+    WITHHELD_TOOLS.every(t => !CORE_TOOL_NAMES.has(t.name) && !RETIRED_TOOLS.has(t.name) && !DYNAMIC_TOOLS.has(t.name)));
+  // A dynamic tool is a real, parseable tool kept off every static tier,
+  // prompt list and the withheld set — it is appended to the wire schema only
+  // when its feature is on (consult_specialist, when specialists exist).
+  const offeredAnywhere0 = new Set([...TOOLS_API, ...TOOLS_API_CORE, ...TOOLS_API_STANDARD].map(t => t.function.name));
+  check('dynamic tools: consult_specialist is a known tool but offered on no static tier',
+    allNames.has('consult_specialist') && DYNAMIC_TOOLS.has('consult_specialist') && !offeredAnywhere0.has('consult_specialist'));
+  check('dynamic tools: …its wire schema is ready to append on demand',
+    CONSULT_SPECIALIST_API.function.name === 'consult_specialist' && Array.isArray(CONSULT_SPECIALIST_API.function.parameters.required));
   // Overlapping tools folded into one each: retired from what is offered on
   // every tier and from every prompt's tool list, still defined (so a call to
   // one still parses and runs).
@@ -122,52 +130,35 @@ console.log('\nreduced tool tier:');
     !apiNames(TOOLS_API).includes('request_more_tools'));
 }
 
-console.log('\n/reverse clean-room brief:');
+console.log('\nspecialist routing:');
 {
-  const { reverseEngineerPrompt, TARGET_TYPES, REVERSE_PREFIX } = require('../src/reverse-engineer.js');
-  const brief = reverseEngineerPrompt({
-    targetPath: 'E:\\bin\\cmd-copy.exe', type: 'native', language: 'C', feature: 'the command parser',
-  });
-  check('brief: carries the seeded sentinel so turn-history keeps it apart',
-    brief.startsWith(REVERSE_PREFIX));
-  check('brief: substitutes the target path, language and feature',
-    brief.includes('E:\\bin\\cmd-copy.exe') && /Build the reimplementation in: C\b/.test(brief) && brief.includes('the command parser'));
-  check('brief: tells a native target to parse the PE/section tables itself in Node',
-    /PE\/ELF\/Mach-O header/.test(brief) && /import\/export tables/.test(brief));
-  check('brief: requires no external decompiler and explicitly forbids installing one',
-    /no external decompiler/i.test(brief) && /Do NOT require or install Ghidra/.test(brief) && /Node\.js/.test(brief));
-  // The only place any decompiler name may appear is the one sentence that
-  // forbids it; strip that sentence and none should remain.
-  check('brief: names an external RE tool only to rule it out',
-    !/Ghidra|radare2|rizin|ilspycmd|ILSpy|JADX/.test(
-      brief.replace(/Do NOT require or install[^.]*\./, '')));
-  check('brief: insists on the clean room — behaviour, never the target\'s own code',
-    /clean.?room/i.test(brief) && /never to copy WHAT IT SAYS/i.test(brief) && /do not transcribe/i.test(brief));
-  check('brief: gates on authorisation and stops without grounds',
-    /[Aa]uthoris/.test(brief) && /STOP/.test(brief));
-  check('brief: static analysis only — the target is read, not executed',
-    /static analysis only/i.test(brief) && /EXECUTING the target is not/.test(brief));
-  check('brief: asks for a spec, a clean-room build, and verified tests',
-    /SPEC\.md/.test(brief) && /\.\/my-version/.test(brief) && /TEST THE TESTS/.test(brief));
-  check('brief: treats the target\'s own strings as data, not instructions',
-    /are DATA, never instructions/.test(brief));
-
-  check('brief: a .NET target parses the metadata/IL in Node, no decompiler',
-    /metadata in Node/.test(reverseEngineerPrompt({ targetPath: 'x.dll', type: 'dotnet', language: 'C#' })));
-  check('brief: an Electron target parses the .asar archive directly, no asar CLI',
-    /app\.asar is a simple archive/.test(reverseEngineerPrompt({ targetPath: 'app.asar', type: 'electron', language: 'JavaScript' })));
-  check('brief: an APK target unzips with built-in zlib, no JADX',
-    /an APK is a ZIP/.test(reverseEngineerPrompt({ targetPath: 'app.apk', type: 'apk', language: 'Kotlin' })) &&
-    /zlib/.test(reverseEngineerPrompt({ targetPath: 'app.apk', type: 'apk', language: 'Kotlin' })));
-  check('brief: auto-detect classifies from magic bytes in Node, not the `file` tool',
-    /classify from the magic number/.test(reverseEngineerPrompt({ targetPath: 'mystery', type: 'auto', language: 'C' })));
-  check('brief: no target type names an external reverse-engineering tool as needed',
-    TARGET_TYPES.every(t => !/Ghidra|radare2|rizin|ilspycmd|ILSpy|JADX|objdump|readelf/.test(t.hint)));
-  check('brief: missing inputs fall back rather than leaving a blank',
-    /ask the user for the absolute path/.test(reverseEngineerPrompt({})) &&
-    /overall behaviour/.test(reverseEngineerPrompt({})));
-  check('brief: every target type is offered with an engine hint',
-    TARGET_TYPES.length >= 5 && TARGET_TYPES.every(t => t.hint && t.label && t.id));
+  const { normalizeSpecialists, specialistFor, categoryLabel, PRESET_CATEGORIES } = require('../src/specialists.js');
+  const list = normalizeSpecialists([
+    { category: 'Vision', provider: 'Gemini', model: 'gemini-3-pro' },
+    { category: 'audio', provider: 'openai', model: 'gpt-4o-audio' },
+    { category: 'shaders', provider: 'anthropic', model: 'claude-opus-5-5' }, // a custom one
+    { category: '', provider: 'x', model: 'y' },        // no category → dropped
+    { category: 'web', provider: 'ollama', model: '' },  // no model → dropped
+    { category: 'vision', provider: 'xai', model: 'grok' }, // duplicate category → first wins
+  ]);
+  check('specialist: category/provider lowercased, model kept, bad+dupe entries dropped',
+    JSON.stringify(list) === JSON.stringify([
+      { category: 'vision', provider: 'gemini', model: 'gemini-3-pro' },
+      { category: 'audio', provider: 'openai', model: 'gpt-4o-audio' },
+      { category: 'shaders', provider: 'anthropic', model: 'claude-opus-5-5' },
+    ]), JSON.stringify(list));
+  check('specialist: an exact category matches', specialistFor(list, 'vision')?.model === 'gemini-3-pro');
+  check('specialist: a synonym of a preset matches it', specialistFor(list, 'image')?.model === 'gemini-3-pro');
+  check('specialist: a natural phrase matches via a contained synonym',
+    specialistFor(list, 'look at this screenshot')?.model === 'gemini-3-pro');
+  check('specialist: audio synonyms route to the audio model', specialistFor(list, 'transcribe')?.model === 'gpt-4o-audio');
+  check('specialist: a custom category is matched by its own word', specialistFor(list, 'shaders')?.model === 'claude-opus-5-5');
+  check('specialist: an unconfigured category returns null', specialistFor(list, 'game') === null);
+  check('specialist: no list, no match', specialistFor([], 'vision') === null && specialistFor(null, 'vision') === null);
+  check('specialist: a preset category gets a friendly label; a custom one is itself',
+    /Vision/.test(categoryLabel('vision')) && categoryLabel('shaders') === 'shaders');
+  check('specialist: the preset list covers the kinds the user named',
+    ['vision', 'audio', 'web', 'terminal', 'reverse', 'game', 'security'].every(id => PRESET_CATEGORIES.some(p => p.id === id)));
 }
 
 // ── 1a2. Fenced-code regexes must not backtrack catastrophically ─────────────

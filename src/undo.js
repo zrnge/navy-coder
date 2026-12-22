@@ -207,6 +207,8 @@ class UndoMethods {
     if (typeof target.rewind?.digest === 'string') this.sessionDigest = target.rewind.digest;
     this._resetPlan();
     this.lastReply = '';
+    // A goal whose turns were cut away is not the goal it was - see there.
+    this._goalAfterRewind?.(turnIds);
 
     await this.saveProjectSession();
     this.view?.webview.postMessage({ type: 'restore', messages: this._messagesForPanel(), digest: this.sessionDigest || '' });

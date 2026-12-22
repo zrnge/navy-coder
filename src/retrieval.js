@@ -193,6 +193,7 @@ class RetrievalMethods {
       let entries;
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
+        if (e.isSymbolicLink()) continue;   // a link can point outside the project
         if (scanned >= maxFiles) return;
         if (e.isDirectory()) {
           if (!RELEVANCE_SKIP_DIRS.has(e.name) && !e.name.startsWith('.')) await walk(path.join(dir, e.name));
@@ -417,6 +418,7 @@ class RetrievalMethods {
       let entries;
       try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
+        if (e.isSymbolicLink()) continue;   // a link can point outside the project
         if (scanned >= maxFiles) return;
         if (e.isDirectory()) {
           if (!RELEVANCE_SKIP_DIRS.has(e.name) && !e.name.startsWith('.')) await walk(path.join(dir, e.name));

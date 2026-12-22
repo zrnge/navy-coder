@@ -2611,75 +2611,200 @@ async function compactContextSuite() {
   }
 }
 
-// ── /reverse: the clean-room reverse-engineering command ─────────────────────
-// Drives the dialog flow through the mock (authorisation, type, language,
-// feature) and checks the seeded brief reaches the turn — not just that the
-// prompt builder is correct (that is in suite-pure).
-async function reverseCommandSuite() {
-  console.log('\n/reverse command wiring:');
+// ── Specialist models: the main model consults another model for a sub-task ──
+async function specialistSuite() {
+  console.log('\nspecialist consult (routing to another model):');
   const os = require('os');
   const { ctrl } = sharedMock();
+  const { CONSULT_SPECIALIST_API } = require('../src/providers/tools.js');
   let provider, tmp;
   const realFetch = global.fetch;
   try {
     const { NavyCoderViewProvider } = require('../src/extension.js');
-    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'navy-rev-'));
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'navy-spec-'));
     provider = new NavyCoderViewProvider(makeContext(tmp));
     provider.projectRoot = tmp;
     provider._wslCache = { available: false };
     const posted = [];
     provider.view = { webview: { postMessage: (m) => { posted.push(m); return Promise.resolve(true); } } };
 
-    const target = path.join(tmp, 'cmd-copy.exe');
-    fs.writeFileSync(target, 'MZ\x00\x00binary');
+    // No specialists configured.
+    ctrl.config.specialists = [];
+    check('specialist: none configured → tool not offered on the wire', (provider._specialistToolsApi() || []).length === 0);
+    check('specialist: …and _hasSpecialists is false', provider._hasSpecialists() === false);
+    const noneRes = await provider.toolConsultSpecialist('vision', 'what is this?');
+    check('specialist: …and the tool says so helpfully', /No specialist models are configured/.test(noneRes), noneRes);
 
-    // The happy path: grounds confirmed, native target, C, a named feature.
-    ctrl.nextWarning = 'I have grounds — continue';
-    ctrl.nextQuickPick = (items) => items.find(i => i.id === 'native');
-    ctrl.nextInputBox = (opts) => /language/i.test(opts.title) ? 'C' : 'the command parser';
-    global.fetch = queueOllamaFetch([{ text: 'Authorisation first: do you own this binary?' }]);
+    // Configure a vision + audio specialist.
+    ctrl.config.specialists = [
+      { category: 'vision', provider: 'ollama', model: 'gemma-vision' },
+      { category: 'audio', provider: 'ollama', model: 'whisper-llm' },
+    ];
+    check('specialist: configured → the consult tool is appended to the schema',
+      provider._specialistToolsApi()[0]?.function?.name === 'consult_specialist' &&
+      CONSULT_SPECIALIST_API.function.name === 'consult_specialist');
+    check('specialist: a vision specialist is found and the hint offers it',
+      provider._visionSpecialist()?.model === 'gemma-vision' && /consult_specialist\("vision"/.test(provider._visionConsultHint()));
+
+    // The headline flow: the main model can't see, so it consults the vision
+    // model, which gets the turn's image and answers. Stash a turn image first.
+    provider._session.turnImages = ['data:image/png;base64,AAAA'];
+    provider.subAgentTokens = { prompt: 0, completion: 0 };
+    const cap = [];
+    global.fetch = queueOllamaFetch([{ text: 'The price label overlaps the product title in the top-right card.' }], cap);
     posted.length = 0;
-    await provider.runReverseEngineer(target, 'qrev1');
+    const res = await provider.toolConsultSpecialist('vision', 'Do any elements overlap in this screenshot, and where?');
+    check('specialist: the answer comes back to the main model', /price label overlaps/.test(res) && /gemma-vision/.test(res), res);
+    check('specialist: it ran on the specialist model, not the main one',
+      cap.some(b => b.model === 'gemma-vision'), JSON.stringify(cap.map(b => b.model)));
+    check('specialist: the image was handed to the vision model',
+      cap.some(b => (b.messages || []).some(m => Array.isArray(m.images) && m.images.includes('AAAA'))),
+      JSON.stringify(cap.map(b => (b.messages || []).map(m => m.images))));
+    check('specialist: the user is told which model is handling it',
+      posted.some(m => m.type === 'systemNotice' && /gemma-vision/.test(m.text) && /Vision/i.test(m.text)));
+    check('specialist: its tokens are billed onto the turn', provider.subAgentTokens.prompt > 0);
 
-    check('reverse: the person\'s message is drawn as /reverse <path>',
-      posted.some(m => m.type === 'seededPrompt' && m.text === `/reverse ${target}` && m.queueId === 'qrev1'),
-      JSON.stringify(posted.filter(m => m.type === 'seededPrompt')));
-    const turn = provider.messages.find(m => m.role === 'user' && /CLEAN-ROOM/.test(m.instruction || ''));
-    check('reverse: the clean-room brief is seeded as the turn\'s instruction, not the user\'s words',
-      Boolean(turn) && turn.text === `/reverse ${target}`);
-    check('reverse: the brief carries the collected inputs',
-      /cmd-copy\.exe/.test(turn.instruction) && /Build the reimplementation in: C\b/.test(turn.instruction) && /the command parser/.test(turn.instruction));
-    check('reverse: the brief tells the model to parse the binary in Node, no external tool',
-      /no external decompiler/i.test(turn.instruction) && /PE\/ELF\/Mach-O header/.test(turn.instruction));
+    // An unconfigured category is refused with the list of what exists.
+    const bad = await provider.toolConsultSpecialist('game', 'make a level');
+    check('specialist: an unconfigured category lists what is available',
+      /No specialist is configured for "game"/.test(bad) && /"vision"/.test(bad) && /"audio"/.test(bad), bad);
 
-    // Declining authorisation stops before anything is seeded or run.
-    ctrl.nextWarning = undefined;
+    // A blank question is rejected before any call.
+    check('specialist: a blank question is refused', /question is required/.test(await provider.toolConsultSpecialist('vision', '  ')));
+
+    // Recursion guard: inside a consult, the tool is not offered again.
+    provider._session._inSpecialistConsult = true;
+    check('specialist: a specialist cannot consult further', (provider._specialistToolsApi() || []).length === 0);
+    provider._session._inSpecialistConsult = false;
+
+    // A non-vision consult does not ship images.
+    const cap2 = [];
+    global.fetch = queueOllamaFetch([{ text: 'Transcript: hello world.' }], cap2);
+    await provider.toolConsultSpecialist('audio', 'Transcribe the attached clip.');
+    check('specialist: a non-vision consult sends no image',
+      !JSON.stringify(cap2).includes('image_url'), JSON.stringify(cap2).slice(0, 80));
+
+    // Automatic vision routing: a blind main model's image is described by the
+    // vision specialist, and the main model is told to use it, not ask the user.
+    provider._session.turnImages = ['data:image/png;base64,LOGO'];
+    const cap3 = [];
+    global.fetch = queueOllamaFetch([{ text: 'A blue stylized anchor — the Navy Coder logo. Text reads "Navy".' }], cap3);
+    const note = await provider._describeImagesForBlindModel('what is this logo');
+    check('auto-vision: the vision specialist is asked to describe the attached image',
+      cap3.some(b => b.model === 'gemma-vision' && (b.messages || []).some(m => Array.isArray(m.images) && m.images.includes('LOGO'))));
+    check('auto-vision: its description comes back for the main model',
+      /stylized anchor/.test(note) && /Navy Coder logo/.test(note));
+    check('auto-vision: …and the main model is told not to ask the user to describe it',
+      /Do not ask the user to describe or re-upload/.test(note));
+    // No vision specialist → empty, so the old "removed the image" path runs.
+    ctrl.config.specialists = [{ category: 'audio', provider: 'ollama', model: 'whisper-llm' }];
+    check('auto-vision: with no vision specialist configured, it stays out of the way',
+      (await provider._describeImagesForBlindModel('x')) === '');
+
+    // The real scenario, through a whole turn: gpt-oss as the main model, an
+    // image attached, a vision specialist set. gpt-oss ACCEPTS the image and
+    // ignores it (no rejection), so the specialist has to look BEFORE the first
+    // main-model call - and the main model must never be sent the image.
+    ctrl.config.specialists = [{ category: 'vision', provider: 'ollama', model: 'gemma-vision' }];
+    ctrl.config.model = 'gpt-oss:120b-cloud';
     provider.messages = [];
     posted.length = 0;
-    await provider.runReverseEngineer(target, 'qrev2');
-    check('reverse: declining authorisation runs nothing', posted.length === 0 && provider.messages.length === 0);
-
-    // A path that does not exist is refused with a clear error, no turn.
-    ctrl.nextWarning = 'I have grounds — continue';
+    const capTurn = [];
+    global.fetch = queueOllamaFetch([
+      { text: 'A blue anchor inside a ring: the Navy Coder logo, with the word "Navy" beneath it.' }, // specialist
+      { text: 'That logo is the Navy Coder anchor.' },                                                  // main model
+    ], capTurn);
+    await provider.askNavy('what is this logo', false, null, [], ['data:image/png;base64,LOGOPIC']);
+    check('auto-vision turn: the specialist ran first, then the main model',
+      capTurn.length === 2 && capTurn[0].model === 'gemma-vision' && capTurn[1].model === 'gpt-oss:120b-cloud',
+      JSON.stringify(capTurn.map(b => b.model)));
+    check('auto-vision turn: the vision model was sent the image',
+      (capTurn[0]?.messages || []).some(m => Array.isArray(m.images) && m.images.includes('LOGOPIC')));
+    check('auto-vision turn: the main model was NOT sent the image',
+      !(capTurn[1]?.messages || []).some(m => Array.isArray(m.images) && m.images.length));
+    check('auto-vision turn: the main model got the description to work from',
+      JSON.stringify(capTurn[1]?.messages || []).includes('blue anchor inside a ring'));
+    check('auto-vision turn: the user sees the answer, not "I can\'t view the image"',
+      /Navy Coder anchor/.test(provider.messages[provider.messages.length - 1]?.text || ''));
+    // A vision specialist that cannot see must fail LOUDLY, not be passed on as a
+    // description: the user is told why, and the main model is told honestly.
+    ctrl.config.model = 'gpt-oss:120b-cloud';
+    ctrl.config.specialists = [{ category: 'vision', provider: 'ollama', model: 'text-only-model' }];
+    provider._session.turnImages = ['data:image/png;base64,LOGO'];
+    // (a) the model replies that it can't see the image (silently ignores it)
     posted.length = 0;
-    await provider.runReverseEngineer(path.join(tmp, 'nope.bin'), 'qrev3');
-    check('reverse: a missing target is refused, not analysed',
-      posted.some(m => m.type === 'error' && /can't find/.test(m.message)) && provider.messages.length === 0);
-
-    // Cancelling a dialog midway (no type chosen) aborts cleanly.
-    ctrl.nextWarning = 'I have grounds — continue';
-    ctrl.nextQuickPick = undefined;
+    global.fetch = queueOllamaFetch([{ text: "I'm sorry, but I can't view the image you attached." }]);
+    const blindNoteA = await provider._describeImagesForBlindModel('what is this');
+    check('blind specialist (silent): the user gets a warning naming the model and the fix',
+      posted.some(m => m.type === 'systemNotice' && /⚠️/.test(m.text) && /text-only-model/.test(m.text) && /Settings → Specialists/.test(m.text)),
+      JSON.stringify(posted.map(m => m.text)));
+    check('blind specialist (silent): its "can\'t see" reply is NOT passed on as a description',
+      !/Work from this description/.test(blindNoteA) && /could not read it/.test(blindNoteA) && /Do not guess/.test(blindNoteA), blindNoteA);
+    // (b) the provider refuses the image outright
     posted.length = 0;
-    await provider.runReverseEngineer(target, 'qrev4');
-    check('reverse: cancelling the type picker aborts with nothing seeded',
-      !posted.some(m => m.type === 'seededPrompt') && provider.messages.length === 0);
+    const refusal = { fail: { status: 500, text: '{"error":"image input is not supported - hint: provide the mmproj"}' } };
+    global.fetch = queueOllamaFetch([refusal, refusal, refusal, refusal, refusal]); // 500s are retried
+    const blindNoteB = await provider._describeImagesForBlindModel('what is this');
+    check('blind specialist (refused): says it cannot take images and what to choose instead',
+      /cannot take images/.test(blindNoteB) && /vision-capable model/.test(blindNoteB) &&
+      posted.some(m => m.type === 'systemNotice' && /⚠️/.test(m.text)), blindNoteB);
+    // (c) a real description is still passed on, and the user is told it worked
+    posted.length = 0;
+    global.fetch = queueOllamaFetch([{ text: 'A blue ship wheel with eight spokes on a white background.' }]);
+    const goodNote = await provider._describeImagesForBlindModel('what is this');
+    check('working specialist: description passed on, no warning',
+      /Work from this description/.test(goodNote) && /ship wheel/.test(goodNote) && !posted.some(m => /⚠️/.test(m.text || '')));
+    check('working specialist: the user is told it looked and handed the result over',
+      posted.some(m => m.type === 'systemNotice' && /↩/.test(m.text) && /text-only-model/.test(m.text)));
+    // A long, genuine description that merely mentions not seeing something is kept.
+    global.fetch = queueOllamaFetch([{ text: 'The screenshot shows a dashboard. ' + 'Cards, charts and a sidebar are visible. '.repeat(30) + 'I cannot see any text in the footer.' }]);
+    check('working specialist: a long real description is not mistaken for a blind reply',
+      /Work from this description/.test(await provider._describeImagesForBlindModel('x')));
+    ctrl.config.specialists = [{ category: 'vision', provider: 'ollama', model: 'gemma-vision' }];
+
+    // The specialist call goes to the SAME Ollama server its model list came
+    // from. In Cloud mode that is ollama.com; it used to be forced to localhost,
+    // where the cloud model has another name, and failed with 404.
+    const urls = [];
+    const urlFetch = async (url) => {
+      urls.push(String(url));
+      return { ok: true, status: 200, text: async () => '',
+        body: makeOneShotBody({ message: { role: 'assistant', content: 'A ship wheel icon.' }, done: true, prompt_eval_count: 5, eval_count: 5 }) };
+    };
+    ctrl.config.ollamaMode = 'cloud';
+    global.fetch = urlFetch;
+    await provider._describeImagesForBlindModel('what is this');
+    check('specialist server: in Ollama Cloud mode the specialist is called on ollama.com',
+      urls.some(u => u.startsWith('https://ollama.com/api/chat')) && !urls.some(u => /localhost/.test(u)), JSON.stringify(urls));
+    urls.length = 0;
+    ctrl.config.ollamaMode = 'local';
+    await provider._describeImagesForBlindModel('what is this');
+    check('specialist server: in local mode it is called on the local host',
+      urls.some(u => /localhost:11434\/api\/chat/.test(u)) && !urls.some(u => /ollama\.com/.test(u)), JSON.stringify(urls));
+    // A model the server doesn't know gets a message that says what to do.
+    posted.length = 0;
+    const missing = { fail: { status: 404, text: '{"error":"model \'deepseek-v4.1-flash\' not found"}' } };
+    global.fetch = queueOllamaFetch([missing, missing, missing, missing, missing]);
+    const notFound = await provider._describeImagesForBlindModel('what is this');
+    check('specialist server: a 404 says the name is not served and to pick it again from the list',
+      /has no model named "gemma-vision"/.test(notFound) && /Pick it again from the list/.test(notFound), notFound);
+
+    // A vision-capable main model is left alone: the image goes straight to it.
+    ctrl.config.model = 'gemma-vision';
+    provider.messages = [];
+    const capSeeing = [];
+    global.fetch = queueOllamaFetch([{ text: 'I can see it.' }], capSeeing);
+    await provider.askNavy('what is this logo', false, null, [], ['data:image/png;base64,LOGOPIC']);
+    check('auto-vision turn: a main model that is itself the vision model gets the image directly',
+      capSeeing.length === 1 && (capSeeing[0].messages || []).some(m => Array.isArray(m.images) && m.images.includes('LOGOPIC')));
   } catch (e) {
-    check('reverse command suite ran', false, e.stack || e.message);
+    check('specialist suite ran', false, e.stack || e.message);
   } finally {
     global.fetch = realFetch;
+    ctrl.config.specialists = [];
     try { provider?.dispose?.(); } catch {}
     try { if (tmp) fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
   }
 }
 
-module.exports = { robustnessSuite, queueCancelSuite, writeLoopGuardSuite, reducedToolsetSuite, hallucinationSuite, toolLedgerSuite, historyDigestSuite, delegateResearchSuite, delegationFanOutSuite, toolBatchingSuite, planSuite, compactContextSuite, reverseCommandSuite };
+module.exports = { robustnessSuite, queueCancelSuite, writeLoopGuardSuite, reducedToolsetSuite, hallucinationSuite, toolLedgerSuite, historyDigestSuite, delegateResearchSuite, delegationFanOutSuite, toolBatchingSuite, planSuite, compactContextSuite, specialistSuite };

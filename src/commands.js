@@ -21,6 +21,7 @@ const { spawn } = require('child_process');
 const { workspaceIsTrusted } = require('./workspace.js');
 const { UNTRUSTED_REFUSAL } = require('./trust.js');
 const { foldPath } = require('./paths.js');
+const { callSignal } = require('./session-context.js');
 
 // Same command, written the same way give or take spacing and case.
 function sameCommand(a, b) {
@@ -153,7 +154,9 @@ class CommandMethods {
   // whether the actual execution ends up going through a shell string or a
   // direct argv spawn. Returns whether the caller may proceed.
   async _approveCommand(displayCommand) {
-    if (this._commandsAutoApproved()) return true;
+    // Auto-approve skips the card - except, during a /goal, for a command that
+    // reaches outside this machine (see _goalScopeGate in src/goal.js).
+    if (this._commandsAutoApproved()) return await this._goalScopeGate(displayCommand, displayCommand);
     const id = this.generateId();
     this.view?.webview.postMessage({ type: 'pendingCommand', id, command: displayCommand });
     return await new Promise((resolve) => {
@@ -183,10 +186,31 @@ class CommandMethods {
       let stdout = '';
       let stderr = '';
       const MAX_BUF = 200000; // cap accumulation — a chatty command must not eat memory
+      // Stop must kill a command already running, not just the model stream.
+      // Without this the turn stayed busy until the command finished (or hit its
+      // timeout) however hard you pressed Stop - the loudest "Stop does nothing".
+      // Whose Stop: a /bg task's own (callSignal), else the chat turn's.
+      const signal = callSignal.getStore() || this.abortController?.signal;
+      if (signal?.aborted) { resolve('Command not run: the turn was stopped.'); return; }
       const child = spawn(bin, args, this._spawnOptions(resolved, { detached: process.platform !== 'win32' }));
-      const timer = setTimeout(() => {
+      let settled = false, timer = null, onAbort = null;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      };
+      onAbort = () => {
         this._killProcessTree(child);
-        resolve('Command timed out after ' + timeout + 'ms\nstdout: ' + stdout.slice(-8000) + '\nstderr: ' + stderr.slice(-8000));
+        finish('Command stopped by the user before it finished.'
+          + (stdout ? '\nstdout so far:\n' + stdout.slice(-4000) : '')
+          + (stderr ? '\nstderr so far:\n' + stderr.slice(-4000) : ''));
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => {
+        this._killProcessTree(child);
+        finish('Command timed out after ' + timeout + 'ms\nstdout: ' + stdout.slice(-8000) + '\nstderr: ' + stderr.slice(-8000));
       }, timeout);
 
       child.stdout.on('data', (data) => {
@@ -202,7 +226,6 @@ class CommandMethods {
         this.view?.webview.postMessage({ type: 'shellChunk', chunk, isStderr: true, streamId });
       });
       child.on('close', (code) => {
-        clearTimeout(timer);
         let out = 'Exit code: ' + code + '\nstdout:\n' + stdout + '\nstderr:\n' + stderr;
         // Cap what goes back to the model: keep the head (exit code + first lines,
         // which the failure tracker parses) and the tail (where errors usually are).
@@ -220,11 +243,10 @@ class CommandMethods {
         if (code !== 0 && looksLikeMissingPathError(out)) {
           out += '\n\n[Navy: this looks like a path/file/command that does not exist, not a code or logic error. Before retrying with a different guessed spelling, list the actual parent directory (e.g. `dir`/`ls` on it, or list_files if it is inside the workspace) and use the exact name it reports — do not guess again.]';
         }
-        resolve(out);
+        finish(out);
       });
       child.on('error', (error) => {
-        clearTimeout(timer);
-        resolve('Command error: ' + error.message);
+        finish('Command error: ' + error.message);
       });
     });
   }
@@ -337,6 +359,8 @@ class CommandMethods {
         `Navy wants to run: ${cmd}${this._sandboxLabelSuffix()}`, { modal: false }, 'Allow', 'Deny'
       );
       if (choice !== 'Allow') return 'Command rejected by user.';
+    } else if (!(await this._goalScopeGate(`Run project: ${cmd}`, cmd))) {
+      return 'Command rejected by user: it reaches a host outside this machine, which was not approved for this goal.';
     }
 
     // If the project is already running, don't kill and restart — report it instead.
@@ -488,6 +512,8 @@ class CommandMethods {
         { modal: false }, 'Allow', 'Deny'
       );
       if (choice !== 'Allow') return 'Process rejected by user.';
+    } else if (!(await this._goalScopeGate(`Start background process: ${command}`, command))) {
+      return 'Process rejected by user: it reaches a host outside this machine, which was not approved for this goal.';
     }
 
     // Distinct from `root` below: persisting needs somewhere real to anchor

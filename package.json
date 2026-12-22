@@ -2,7 +2,7 @@
   "name": "navy-coder",
   "displayName": "Navy AI Coder",
   "description": "Local-first AI coding agent that asks before it acts: approve every diff and command, zero runtime dependencies, /audit supply-chain scans and /playthrough browser QA. Ollama, LM Studio or your own key.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "Zrnge",
   "repository": {
     "type": "git",
@@ -53,7 +53,21 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "In a workspace you have not trusted, Navy still opens and can read files and answer questions, but it will not run shell commands, start language toolchains, launch MCP servers, or send file contents to an embeddings provider."
+      "description": "In a workspace you have not trusted, Navy still opens and can read files and answer questions, but it will not run shell commands, git, a browser or language toolchains, launch MCP servers, or send file contents to an embeddings provider. The folder's own settings cannot change Navy's instructions, models or tools.",
+      "restrictedConfigurations": [
+        "navy.systemPrompt",
+        "navy.skills",
+        "navy.model",
+        "navy.completionModel",
+        "navy.inlineCompletions",
+        "navy.embeddingModel",
+        "navy.escalationModel",
+        "navy.escalationProvider",
+        "navy.specialists",
+        "navy.mcpServers",
+        "navy.sandboxImage",
+        "navy.shell"
+      ]
     },
     "virtualWorkspaces": {
       "supported": false,
@@ -75,6 +89,7 @@
         },
         "navy.host": {
           "type": "string",
+          "scope": "machine",
           "default": "http://localhost:11434",
           "description": "Base URL of the inference server (Ollama, LM Studio, or any OpenAI-compatible endpoint)."
         },
@@ -121,6 +136,7 @@
         },
         "navy.approvalMode": {
           "type": "string",
+          "scope": "machine",
           "default": "ask-always",
           "enum": [
             "auto-approve",
@@ -134,6 +150,7 @@
         },
         "navy.commandApproval": {
           "type": "string",
+          "scope": "machine",
           "default": "ask-always",
           "enum": [
             "auto-approve",
@@ -157,13 +174,6 @@
             "Return the complete new file content"
           ],
           "description": "Format the model should use when editing files."
-        },
-        "navy.maxToolIterations": {
-          "type": "number",
-          "default": 100,
-          "minimum": 1,
-          "maximum": 200,
-          "description": "Maximum number of tool-use iterations Navy Coder can perform in one turn."
         },
         "navy.fileEditSoftCap": {
           "type": "number",
@@ -201,6 +211,7 @@
         },
         "navy.provider": {
           "type": "string",
+          "scope": "machine",
           "default": "ollama",
           "enum": [
             "ollama",
@@ -217,6 +228,9 @@
             "qwen",
             "minimax",
             "mimo",
+            "deepinfra",
+            "opencode",
+            "opencode-go",
             "custom"
           ],
           "enumDescriptions": [
@@ -234,12 +248,16 @@
             "Alibaba Qwen via Model Studio / DashScope (dashscope-intl.aliyuncs.com/compatible-mode/v1 — set navy.apiBase to https://dashscope.aliyuncs.com/compatible-mode/v1 for the mainland-China endpoint; a key issued in one region is not valid in the other)",
             "MiniMax (api.minimax.io — set navy.apiBase to https://api.minimax.chat/v1 for the mainland-China endpoint; the older api.minimaxi.com host is still live but rejects current international keys)",
             "Xiaomi MiMo (api.xiaomimimo.com)",
+            "DeepInfra — hosted open models, priced per token (api.deepinfra.com/v1/openai)",
+            "OpenCode Zen — pay-as-you-go models from the OpenCode console (opencode.ai). For an OpenCode Go subscription use opencode-go",
+            "OpenCode Go — the OpenCode subscription plans (opencode.ai). For pay-as-you-go credits use opencode",
             "Custom OpenAI-compatible endpoint (set navy.apiBase)"
           ],
           "description": "AI provider to use."
         },
         "navy.ollamaMode": {
           "type": "string",
+          "scope": "machine",
           "default": "local",
           "enum": [
             "local",
@@ -254,6 +272,7 @@
         },
         "navy.apiBase": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Base URL override for the provider API (e.g. https://api.openai.com/v1). Used when provider is 'custom' or to override a built-in provider's URL."
         },
@@ -278,6 +297,7 @@
         },
         "navy.searchApiKey": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "API key for web search. Tavily keys start with 'tvly-'; any other non-empty value is treated as a Brave Search key. Leave empty to use DuckDuckGo (no key required)."
         },
@@ -311,6 +331,7 @@
         },
         "navy.chromePath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "markdownDescription": "Path to the Chrome/Edge/Chromium executable Navy drives for `/playthrough` visual website testing. Leave empty to auto-detect (Google Chrome, then Microsoft Edge, then Chromium in their standard install locations). Set this only if your browser is installed somewhere unusual, or to pin a specific build. Example (Windows): `C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe`."
         },
@@ -342,6 +363,7 @@
         },
         "navy.sandboxMode": {
           "type": "string",
+          "scope": "machine",
           "default": "off",
           "enum": [
             "off",
@@ -362,6 +384,53 @@
           "default": "",
           "markdownDescription": "A stronger model to hand a turn to when Navy is stuck: two fixes in a row leaving the same check failing, one file edited five times without settling, or reasoning going in circles. It takes the rest of that turn; the next turn starts on your usual model again. The switch is announced in the chat, since it may cost more. Empty: never switch. Use `#navy.escalationProvider#` if it lives on another provider."
         },
+        "navy.specialists": {
+          "type": "array",
+          "default": [],
+          "markdownDescription": "Specialist models the main model can hand a single sub-task to, each on whatever provider you have an API key for. The main model (`#navy.model#`) still drives every turn; when it hits something another model is better at — the clearest case being that it can't see an image but you've set a vision specialist — it calls `consult_specialist`, gets that model's answer, and carries on. Each entry is a **category** (a preset like `vision`, `audio`, `web`, `terminal`, `reverse`, `security`, or your own word), a **provider**, and a **model**. Easiest to set up in the Specialists section of Navy's settings panel, which lists each provider's models for you.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "category": {
+                "type": "string",
+                "description": "The task kind this model handles, e.g. vision, audio, web, terminal, reverse, security — or your own label."
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "ollama",
+                  "lmstudio",
+                  "anthropic",
+                  "openai",
+                  "deepseek",
+                  "gemini",
+                  "xai",
+                  "zai",
+                  "groq",
+                  "openrouter",
+                  "moonshot",
+                  "qwen",
+                  "minimax",
+                  "mimo",
+                  "deepinfra",
+                  "opencode",
+                  "opencode-go",
+                  "custom"
+                ],
+                "description": "The provider this model runs on, using that provider's saved API key."
+              },
+              "model": {
+                "type": "string",
+                "description": "The model name on that provider."
+              }
+            },
+            "required": [
+              "category",
+              "provider",
+              "model"
+            ]
+          }
+        },
         "navy.escalationProvider": {
           "type": "string",
           "default": "",
@@ -381,9 +450,17 @@
             "qwen",
             "minimax",
             "mimo",
+            "deepinfra",
+            "opencode",
+            "opencode-go",
             "custom"
           ],
           "markdownDescription": "The provider `#navy.escalationModel#` runs on, using that provider's saved API key. Empty: the same provider as `#navy.provider#`."
+        },
+        "navy.changeSummary": {
+          "type": "boolean",
+          "default": false,
+          "description": "Append a '2 files changed / Deleted / Commands' summary to the end of a turn's reply. Off by default: the diff and terminal cards already show every change inline. Warnings about a change that did NOT happen are always shown, whatever this is set to."
         },
         "navy.selfReview": {
           "type": "string",
@@ -418,6 +495,50 @@
           "default": 0,
           "markdownDescription": "Context window to use, in tokens. `0` (the default) means **Max** — whatever the current model actually reports, so it follows the model automatically instead of being pinned to a number that stops being right the moment you switch. Pick a smaller size from the dropdown next to the model picker when the maximum is more than you want: for Ollama this is sent as `num_ctx` and directly controls how much memory the KV cache reserves, so lowering it is the fix if a large-window local model loads slowly or offloads to CPU. For hosted providers the window is fixed by the API and can't be changed from here — a smaller value there only tells Navy to treat the conversation as full sooner. Always clamped to what the model actually supports.",
           "minimum": 0
+        },
+        "navy.autoCompactAt": {
+          "type": "number",
+          "default": 50,
+          "minimum": 0,
+          "maximum": 95,
+          "description": "Auto-compact: once a running turn's conversation passes this percent of the model's context window, Navy has the model summarise the turn's older steps and continues from the summary, keeping the request, the most recent steps and its own record of files and commands word for word. Keeps long turns - a /goal above all - from re-sending everything on every step and from filling the window. 0 turns it off (the old pruning at the window's edge still applies)."
+        },
+        "navy.turnCheckpointTokens": {
+          "type": "number",
+          "default": 5000000,
+          "minimum": 0,
+          "description": "Turns have no step limit, so a long one checks in with you: after this many tokens it pauses between steps and asks 'Keep going?' - one click carries on, and it waits without spending anything until you answer. 0 turns the checkpoint off. A /goal with its own --budget uses that instead."
+        },
+        "navy.goalAllowedHosts": {
+          "type": "array",
+          "scope": "machine",
+          "items": { "type": "string" },
+          "default": ["github.com", "*.github.com", "*.githubusercontent.com", "gitlab.com", "bitbucket.org", "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "crates.io", "*.crates.io", "proxy.golang.org", "sum.golang.org", "rubygems.org", "repo.maven.apache.org", "repo1.maven.org", "nuget.org", "*.nuget.org", "nodejs.org"],
+          "description": "During a /goal, a command, background process or page that reaches a host outside this machine asks first - even with commands auto-approved - unless the host is on this list. '*.example.com' covers its subdomains. Defaults to source and package registries, so cloning and installing do not stop a goal. A card's 'Allow for this goal' adds hosts for that goal only."
+        },
+        "navy.goalResumeOnStartup": {
+          "type": "string",
+          "scope": "machine",
+          "default": "ask",
+          "enum": ["ask", "auto", "never"],
+          "enumDescriptions": [
+            "Offer to resume a goal that was being worked on when VS Code closed",
+            "Resume it automatically in its own tab when the project opens",
+            "Leave it paused; resume it yourself from the goal bar"
+          ],
+          "description": "What happens to a /goal that was still being worked on when the window closed or VS Code restarted. A goal works in its own chat tab, so resuming it never takes over the chat you are using."
+        },
+        "navy.goalTokenBudget": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Tokens one run of a /goal may spend before it pauses (a run is a start or a resume; Resume gives it the budget again). 0 means no limit - the goal runs until it is met or you stop it. A single goal can override this with --budget, e.g. /goal tests pass --budget 2m."
+        },
+        "navy.autoCompactMaxTokens": {
+          "type": "number",
+          "default": 150000,
+          "minimum": 0,
+          "description": "Auto-compact also runs once a turn's conversation passes this many tokens, whatever the window - on a 1M-token model, 50% would otherwise mean half a million tokens sent on every step. 0 means no limit beyond navy.autoCompactAt."
         },
         "navy.mcpServers": {
           "type": "object",
@@ -454,6 +575,7 @@
         },
         "navy.providerFallbacks": {
           "type": "array",
+          "scope": "machine",
           "default": [],
           "markdownDescription": "Backup providers to try, in order, if the primary provider (`navy.provider`/`navy.model`) fails with a rate limit, a server outage, or a network error — never for an API-key/auth problem, a quota/billing limit, or a conversation too large for the model, since those need YOU to fix something rather than a different account to silently pay for. Empty by default — opt-in only. Each entry needs its own API key already saved (the key icon next to the model picker) for its provider; Navy always says plainly in the chat when a fallback actually runs, including which provider handled the request, so you're never surprised by what ran or which account it billed. Example: `[{ \"provider\": \"anthropic\", \"model\": \"claude-sonnet-5\" }, { \"provider\": \"ollama\", \"model\": \"llama3\", \"host\": \"http://localhost:11434\" }]`.",
           "items": {
@@ -461,7 +583,7 @@
             "properties": {
               "provider": {
                 "type": "string",
-                "description": "Provider id — same values as navy.provider (ollama, anthropic, openai, gemini, deepseek, xai, zai, groq, openrouter, moonshot, qwen, minimax, mimo, lmstudio, custom)."
+                "description": "Provider id — same values as navy.provider (ollama, anthropic, openai, gemini, deepseek, xai, zai, groq, openrouter, moonshot, qwen, minimax, mimo, deepinfra, opencode, opencode-go, lmstudio, custom)."
               },
               "model": {
                 "type": "string",

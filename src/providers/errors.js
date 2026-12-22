@@ -4,12 +4,29 @@
 
 // Strip identifiers and secrets from an error string before it's shown anywhere.
 function redactError(text) {
-  return String(text || '')
+  return htmlErrorToText(String(text || ''))
     .replace(/\b(org|user|proj|sess|req|acct)_[A-Za-z0-9]{6,}\b/g, '$1_…')
     .replace(/\buser-[A-Za-z0-9]{6,}\b/g, 'user-…')
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-…')
     .replace(/"user_id"\s*:\s*"[^"]*"/g, '"user_id":"…"')
     .replace(/"organization"\s*:\s*"[^"]*"/g, '"organization":"…"');
+}
+
+// An edge gateway (Ollama Cloud sits behind Google's) answers with an HTML
+// error page, not JSON, so the chat used to show a wall of <html><head>… tags.
+// When the body is HTML, keep only its readable text: the <title> and the
+// visible words, collapsed to a line.
+function htmlErrorToText(text) {
+  const s = String(text || '');
+  const at = s.search(/<(?:html|head|body|title|h\d|meta|!doctype)/i);
+  if (at < 0) return s;
+  const prefix = s.slice(0, at).trim();   // e.g. "Ollama error — Ollama returned 403:"
+  const readable = s.slice(at)
+    .replace(/<[^>]*>/g, ' ')          // drop tags (the <title>/<h1>/<h2> text stays as words)
+    .replace(/&[a-z#0-9]+;/gi, ' ')    // and entities
+    .replace(/\s+/g, ' ')
+    .trim();
+  return [prefix, readable].filter(Boolean).join(' ').slice(0, 400) || s.slice(0, 400);
 }
 
 // Classify a provider error message. Returns { kind, title, tips: [..] } — or
@@ -107,6 +124,25 @@ function classifyProviderError(providerLabel, rawMessage) {
       title: `${providerLabel}: this Gemini thinking model needs Google's native API for tools`,
       tips: ['Pick a non-thinking Gemini model (e.g. gemini-2.0-flash) from the dropdown.',
              'Or use Anthropic/OpenAI/Ollama for multi-step tool tasks.'],
+    };
+  }
+  // A 403 from a hosted provider is almost never the model: it is the edge
+  // gateway in front of it (Ollama Cloud runs behind Google's) refusing the
+  // request before the API sees it - the HTML "Forbidden" page, not JSON.
+  // Deliberately NOT transient: retrying hammers a gateway that is already
+  // refusing you, and on an abuse/firewall block that makes it last longer.
+  // 'permission denied'/'access denied' are the same gate worded differently;
+  // guarded so an ordinary filesystem permission error never reaches here.
+  if (has(/\b(403|forbidden)\b/i)
+      || has(/\b(permission|access) denied\b/i) && has(/\b(http|request|server|gateway|cloud|endpoint|api)\b/i)
+      || has(/does not have permission to (?:get|access|post)/i)) {
+    return {
+      kind: 'forbidden',
+      title: `${providerLabel}: the server refused this request (403 Forbidden)`,
+      tips: ['This is the provider\'s gateway refusing the request before the model sees it — not a bug in Navy and usually not your API key.',
+             'A firewall can block a request for what it contains: start a NEW chat and send a short, plain message. If that works, the earlier conversation\'s content was the trigger.',
+             'It can also follow a burst of very large or rapid requests. Wait a few minutes, send less (New chat, fewer/smaller files, Context off), or use local Ollama.',
+             'If every request fails, check your account and usage on the provider\'s site.'],
     };
   }
   if (has(/\b(500|502|503|529|overloaded|internal server error|bad gateway|service unavailable)\b/i)) {

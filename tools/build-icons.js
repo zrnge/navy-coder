@@ -41,6 +41,7 @@ const ICON_MAP = {
   web: 'globe',
   run: 'play',
   background: 'gear',
+  goal: 'bullseye',
   // Panel furniture
   close: 'xmark',
   check: 'check',

@@ -100,6 +100,20 @@
   --card-margin:  var(--space-3) 0 var(--space-5);
   --card-rail:    3px;   /* the coloured left edge that types a card */
 
+  /* ── Reading column ────────────────────────────────────────────────────────
+     The panel can be dragged as wide as the window. Nothing used to bound the
+     conversation, so on a wide panel a reply ran on as one line the width of
+     the screen, your messages hugged the far edge, and the composer's controls
+     were pushed to opposite ends with a gap of a thousand pixels between them.
+     Past --content-max the transcript, the composer and the docks above it
+     share one centred column; below it nothing changes.
+
+     Both are padding/offset values: a percentage here resolves against the
+     element that USES the token, which is always a full-width box. */
+  --content-max:    860px;
+  --content-inset:  max(0px, calc((100% - var(--content-max)) / 2));
+  --content-gutter: max(var(--space-5), var(--content-inset));
+
   /* What this stylesheet ASKS the scrollbar to be. The host does not always
      agree — VS Code's webview applies its own scrollbar styling on top — so the
      arrows beside it use --scroll-arrow-inset instead, which main.js overwrites
@@ -135,6 +149,13 @@ select {
 .app {
   display: grid;
   grid-template-rows: auto 1fr auto;
+  /* One column, never wider than the panel. Left implicit, the column is sized
+     `auto`, and its minimum is the widest thing anything in it refuses to wrap:
+     a /goal verdict of a few thousand characters on the goal bar's one-line
+     reason made it 11,000px wide on a 1,500px panel, the overflow was clipped,
+     and the transcript, the goal bar and the composer all slid off the right
+     edge. minmax(0, …) lets the content truncate or wrap instead. */
+  grid-template-columns: minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
 }
@@ -393,7 +414,7 @@ select option:hover {
   gap: var(--space-6);
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-6) var(--space-5) 32px;
+  padding: var(--space-6) var(--content-gutter) 32px;
   /* scroll-behavior: smooth removed — rapid per-chunk calls cause jitter during streaming */
 }
 /* Pushes messages to the bottom when content is short — shrinks to zero on overflow. */
@@ -1214,7 +1235,7 @@ select option:hover {
   gap: var(--space-1);
   max-height: 25vh;
   overflow-y: auto;
-  padding: var(--space-3) var(--space-5);
+  padding: var(--space-3) var(--content-gutter);
   background: var(--sunken);
   border-top: 1px solid var(--border);
 }
@@ -1333,13 +1354,139 @@ select option:hover {
 .task-dock-stop:hover:not(:disabled) { border-color: var(--red-line-strong); }
 .task-dock-stop:disabled { opacity: 0.6; cursor: default; }
 
+/* ── /goal ─────────────────────────────────────────────────────────────────
+   The goal bar sits with the task dock above the composer. Its left rail says
+   the state at a glance: accent while working, amber while paused, green once
+   met - the same colours the check cards in the transcript use. */
+.goal-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--content-gutter);
+  background: var(--sunken);
+  border-top: 1px solid var(--border);
+  box-shadow: inset var(--card-rail) 0 0 var(--accent);
+}
+.goal-bar[hidden] { display: none; }
+/* Its text is one line each, truncated - and must never size the panel: a
+   verifier's reason can run to thousands of characters. */
+.goal-bar > * { min-width: 0; max-width: 100%; }
+.goal-bar[data-status="paused"] { box-shadow: inset var(--card-rail) 0 0 var(--amber); }
+.goal-bar[data-status="met"] { box-shadow: inset var(--card-rail) 0 0 var(--green); }
+
+.goal-bar-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+/* Icons are 1em and currentColor (see .icon): size and colour come from here. */
+.goal-bar-icon { flex-shrink: 0; display: flex; font-size: var(--fs-md); color: var(--accent); }
+.goal-bar[data-status="paused"] .goal-bar-icon { color: var(--amber); }
+.goal-bar[data-status="met"] .goal-bar-icon { color: var(--green); }
+
+.goal-bar-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.goal-bar-status {
+  flex-shrink: 0;
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+.goal-bar[data-status="checking"] .goal-bar-status { animation: task-dock-pulse 1.8s ease-in-out infinite; }
+.goal-bar[data-status="paused"] .goal-bar-status { color: var(--amber); background: var(--amber-soft); border-color: var(--amber-line); }
+.goal-bar[data-status="met"] .goal-bar-status { color: var(--green); background: var(--green-soft); border-color: var(--green); }
+.goal-bar-status.near-budget { color: var(--amber); background: var(--amber-soft); border-color: var(--amber-line); }
+
+.goal-bar-btn {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.goal-bar-btn:hover { color: var(--text); border-color: var(--border-hover); }
+.goal-bar-resume { color: var(--gold); background: var(--accent-wash); border-color: var(--accent-line); }
+.goal-bar-resume:hover { color: var(--gold-hover); border-color: var(--accent-line-strong); }
+
+.goal-bar-reason {
+  padding-left: calc(12px + var(--space-3));   /* under the text, past the icon */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
+/* One goal check, in the turn where it happened. */
+.goal-check {
+  margin: var(--card-margin);
+  padding: var(--card-pad-y) var(--card-pad-x);
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-left: var(--card-rail) solid var(--accent);
+  border-radius: var(--radius-md);
+  animation: navy-appear 0.18s ease-out;
+}
+.goal-check.met { border-left-color: var(--green); }
+.goal-check.paused { border-left-color: var(--amber); }
+.goal-check-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+}
+.goal-check-mark { flex-shrink: 0; display: flex; color: var(--accent); }
+.goal-check.met .goal-check-mark { color: var(--green); }
+.goal-check.paused .goal-check-mark { color: var(--amber); }
+.goal-check-via {
+  margin-left: auto;
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  color: var(--muted);
+}
+.goal-check-reason {
+  margin-top: var(--space-2);
+  max-height: 9em;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+
 .composer {
   max-width: 100%;
   margin: 0 auto;
   background: var(--bg);
   border: none;
   border-radius: 0;
-  padding: 10px var(--space-5) 11px;
+  padding: 10px var(--content-gutter) 11px;
   box-shadow: none;
   transition: none;
 }
@@ -2092,6 +2239,26 @@ textarea:focus {
 }
 .settings-link:hover { color: var(--gold-hover); }
 
+/* Specialists rule-builder: category | provider | model | remove. */
+.specialist-rows { display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-3); }
+.specialist-row { display: flex; gap: var(--space-2); align-items: center; }
+.specialist-row .spec-category { flex: 0 0 28%; min-width: 0; }
+.specialist-row .spec-provider { flex: 0 0 30%; min-width: 0; }
+.specialist-row .spec-model-wrap { flex: 1 1 auto; min-width: 0; }
+.specialist-row .spec-model-wrap .spec-model { width: 100%; }
+.specialist-row .spec-remove {
+  flex: 0 0 auto;
+  width: 24px; height: 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 4px);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  line-height: 1;
+  font-size: var(--fs-xl);
+}
+.specialist-row .spec-remove:hover { color: var(--text); border-color: var(--border-hover); }
+
 .setting-group {
   margin-bottom: 12px;
 }
@@ -2321,6 +2488,17 @@ textarea:focus {
   border-color: var(--border);
   font-weight: 600;
 }
+/* Delivered into the running turn: sent, so not dimmed - just labelled. */
+.msg-queue-tag.delivered {
+  color: var(--muted);
+  background: transparent;
+  border-color: var(--border);
+  font-weight: 600;
+}
+/* A diff of a file that runs on its own (git hook, .vscode/tasks.json). */
+.diff-card.runs-on-its-own {
+  border-color: var(--amber);
+}
 
 /* ── System notice ────────────────────────────────────────────────────────── */
 .system-notice {
@@ -2456,6 +2634,31 @@ textarea:focus {
   opacity: 1;
 }
 .send-button.stop-mode:hover { background: #e53935; }
+/* Stop pressed, the turn winding down (a running command being killed): the
+   button dims and stops responding to a second jab, so it reads as "working on
+   it" rather than "did nothing". */
+.send-button.stop-mode.stopping { opacity: 0.6; pointer-events: none; }
+
+/* A long turn's earlier steps, folded out of the page - see foldEarlierSteps. */
+.earlier-steps { margin: var(--space-2) 0; }
+.earlier-steps-btn {
+  padding: var(--space-1) var(--space-4);
+  font-size: var(--fs-sm);
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.earlier-steps-btn:hover { color: var(--text); border-color: var(--border-hover); }
+
+/* A /goal scope check: why it is asking, above the command it is about. */
+.command-card.scope-check { border-left: var(--card-rail) solid var(--amber); }
+.scope-reason {
+  padding: var(--space-3) var(--card-pad-x) 0;
+  font-size: var(--fs-sm);
+  color: var(--amber);
+}
 
 /* ── Scrollbar ────────────────────────────────────────────────────────────── */
 ::-webkit-scrollbar {
@@ -2675,8 +2878,10 @@ textarea:focus {
 .at-dropdown {
   position: absolute;
   bottom: calc(100% + 4px);
-  left: 0;
-  right: 0;
+  /* Hangs off the full-width .composer-wrap, so it is inset to the column the
+     composer sits in - 0 on a normal panel, as before. */
+  left: var(--content-inset);
+  right: var(--content-inset);
   z-index: 50;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -3808,7 +4013,8 @@ textarea:focus-visible,
 
 @media (prefers-reduced-motion: reduce) {
   .message, .diff-card, .command-card, .term-card, .run-project-card,
-  .system-notice, .restore-note, .activity-log, .activity-row, .continue-btn {
+  .system-notice, .restore-note, .activity-log, .activity-row, .continue-btn,
+  .goal-check, .goal-bar[data-status="checking"] .goal-bar-status {
     animation: none;
   }
 
@@ -4253,3 +4459,100 @@ textarea:focus-visible,
   color: var(--muted);
 }
 .question-status:not(:empty) { margin-top: var(--space-3); }
+
+/* A form: several questions, typed answers, likely values one click away. */
+.question-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.question-item-label {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-weight: 600;
+  font-size: var(--fs-md);
+  margin-bottom: var(--space-2);
+}
+.question-optional {
+  font-weight: 400;
+  font-size: var(--fs-2xs);
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.question-item .question-other { margin-top: var(--space-2); }
+.question-item .question-options + .question-other .question-input { font-size: var(--fs-sm); }
+.question-option.selected {
+  border-color: var(--gold);
+  box-shadow: inset 0 0 0 1px var(--gold);
+}
+.question-options.multiple .question-option .question-label::before {
+  content: '';
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin-right: var(--space-2);
+  border: 1px solid var(--muted);
+  border-radius: var(--radius-sm);
+  vertical-align: -0.05em;
+}
+.question-options.multiple .question-option.selected .question-label::before {
+  background: var(--gold);
+  border-color: var(--gold);
+}
+textarea.question-input {
+  resize: vertical;
+  min-height: 4.5em;
+  line-height: 1.4;
+}
+.question-input:focus { outline: 1px solid var(--gold); outline-offset: -1px; }
+.question-reveal,
+.question-skip {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.question-reveal:hover,
+.question-skip:hover { border-color: var(--gold); }
+.question-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.question-suggestion {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--vscode-editor-background);
+  color: inherit;
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.question-suggestion:hover { border-color: var(--gold); color: var(--gold); }
+.question-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+.question-send:disabled { opacity: 0.5; cursor: default; }
+.question-summary {
+  display: grid;
+  gap: var(--space-1) 0;
+  margin: 0;
+  font-size: var(--fs-md);
+}
+.question-summary dt { color: var(--muted); font-size: var(--fs-sm); }
+.question-summary dd { margin: 0 0 var(--space-2); overflow-wrap: anywhere; }
+.question-summary dd.blank { color: var(--muted); font-style: italic; }

@@ -138,6 +138,25 @@ async function providerFallbackSuite() {
     check('isTransientProviderError: context-length is NOT transient', !isTransientProviderError("This model's maximum context length is 8192 tokens"));
     check('isTransientProviderError: an unclassified error is NOT transient (never guess it\'s safe to retry elsewhere)', !isTransientProviderError('something bizarre happened'));
 
+    // A 403 from a hosted provider's edge gateway (the Ollama Cloud case): the
+    // real HTML page, which must classify as `forbidden`, read cleanly (no HTML
+    // tags in the chat), and NOT be transient (retrying hammers the gateway).
+    const { classifyProviderError, formatProviderError, redactError } = require('../src/providers/errors.js');
+    const html403 = 'Ollama error — Ollama returned 403:\n<html><head>\n<meta http-equiv="content-type" content="text/html;charset=utf-8">\n<title>403 Forbidden</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n<h1>Error: Forbidden</h1>\n<h2>Your client does not have permission to get URL <code>/api/chat</code> from this server.</h2>\n</body></html>';
+    check('403: a forbidden/HTML gateway page classifies as `forbidden`', classifyProviderError('Ollama', html403)?.kind === 'forbidden');
+    check('403: it is NOT transient — a goal must not retry into a gateway already refusing it', !isTransientProviderError(html403));
+    check('403: the HTML is stripped to readable text, with no tags left',
+      !/[<>]/.test(redactError(html403)) && /does not have permission to get URL \/api\/chat/.test(redactError(html403)), redactError(html403));
+    check('403: the shown message names the cause and what to do, without a wall of HTML',
+      /refused this request \(403 Forbidden\)/.test(formatProviderError('Ollama', html403))
+      && /start a NEW chat/.test(formatProviderError('Ollama', html403)) && !/<html|<head/.test(formatProviderError('Ollama', html403)));
+    check('403: "does not have permission to get URL" alone (no status number) is still forbidden',
+      classifyProviderError('X', 'Your client does not have permission to get URL /api/chat')?.kind === 'forbidden');
+    check('403: a bare 500 is still a transient server error, not forbidden',
+      classifyProviderError('X', 'HTTP 500 internal server error')?.kind === 'server_error' && isTransientProviderError('HTTP 500'));
+    check('403: a filesystem "permission denied" is NOT mis-read as a provider 403',
+      classifyProviderError('X', 'EACCES: permission denied, open /etc/passwd') === null);
+
     const { NavyCoderViewProvider } = require('../src/extension.js');
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'navy-failover-'));
     provider = new NavyCoderViewProvider(makeContext(tmp));
@@ -562,7 +581,8 @@ async function providerEndpointSuite() {
   // what z.ai did, having no entry at all.
   const fallbacks = NavyCoderViewProvider.MODEL_FALLBACKS;
   const keyed = ['openai', 'anthropic', 'deepseek', 'gemini', 'xai', 'zai', 'groq',
-                 'openrouter', 'moonshot', 'qwen', 'minimax', 'mimo'];
+                 'openrouter', 'moonshot', 'qwen', 'minimax', 'mimo',
+                 'deepinfra', 'opencode', 'opencode-go'];
   const missing = keyed.filter(p => !Array.isArray(fallbacks[p]) || fallbacks[p].length === 0);
   check('endpoints: every keyed provider has fallback models', missing.length === 0, missing.join(', '));
 

@@ -1,5 +1,179 @@
 # Changelog
 
+## [0.4.1] - 2026-12-22
+
+**Security release — update recommended.** A repository could redirect your
+saved API key to its own server, and in Restricted Mode a hostile folder could
+run code through the playthrough browser or git. Both are fixed, along with
+several related holes found while reviewing them (details below).
+
+A main model can now also consult other models you choose for the things it is
+not good at — the multimodal router — so a text-only model finally handles
+images, audio and the rest by handing them to a specialist and continuing with
+the answer. It can hand a whole piece of work to a sub-agent, and a message you
+send while Navy is working now reaches it at its next step instead of waiting
+for the turn to end.
+
+### Security
+
+- **A repository's `.vscode/settings.json` could send your API key to any
+  server.** `navy.apiBase` (and `navy.host`, `navy.provider`,
+  `navy.providerFallbacks`) were read from workspace settings, in trusted and
+  untrusted workspaces alike, so a cloned repository could point your provider
+  at its own server and receive your key with the first chat message. Every
+  setting that decides where a key is sent, which program runs, or whether
+  something runs without asking is now read from user settings only:
+  `navy.provider`, `navy.apiBase`, `navy.host`, `navy.ollamaMode`,
+  `navy.providerFallbacks`, `navy.approvalMode`, `navy.commandApproval`,
+  `navy.sandboxMode`, `navy.chromePath`, `navy.goalAllowedHosts` and
+  `navy.searchApiKey`. Reported by Livio Victoriano (GitHub: Gammaeater).
+- **Code execution in Restricted Mode through the playthrough browser.** The
+  browser launch did not check workspace trust and ran whatever
+  `navy.chromePath` named — a value a repository could set, together with
+  `navy.commandApproval` to skip the approval card. The browser is no longer
+  launched in an untrusted workspace, and both settings are user-only.
+- **Code execution in Restricted Mode through git.** The model's git tools ran
+  git in an untrusted folder, and a folder shipped with its own `.git/config`
+  can name a program for git to run (`core.fsmonitor` runs on every
+  `git status`). They now refuse in an untrusted workspace, and always run with
+  `core.fsmonitor` off and without external diff or textconv drivers.
+- **File auto-approve could become code execution.** With file changes on
+  auto-approve, a write to `.git/hooks/`, `.git/config`, `.vscode/tasks.json`
+  and the like went through silently, and git or VS Code would then run it.
+  Changes to `.git/`, `.vscode/`, `.husky/` and `.envrc` now always ask, and
+  the diff says the file can make code run.
+- **`navy.projectRoot` could take the file tools outside the project.** A
+  value outside the folders open in the window (the home folder, say), set by
+  the repository's settings, became the boundary every file tool is held to.
+  Such a root is now refused.
+- **Symlinks escaped the project.** A new file written under a symlinked folder
+  landed outside the project, and search, find-relevant and the embedding
+  upload read through symlinked files. Links are now resolved through the
+  nearest existing folder, and the directory walks skip them. Files a skill
+  ships are checked through links too.
+- **`fetch_url` asked no one.** Text the model read could have it put a secret
+  into a URL and fetch it. A new host now asks once per chat while commands
+  are on ask-always, and every redirect is checked.
+- **The panel's Open button opened any URL** a dev server printed, including
+  `file:` URIs that Windows runs. Only http(s) is opened now.
+- **Restricted Mode now ignores** a folder's `navy.systemPrompt`, `navy.skills`,
+  `navy.mcpServers`, `navy.model` and related settings, as it already ignored
+  its `AGENTS.md`.
+- **Approval cards show invisible and bidirectional characters** as their code
+  points, so a command cannot be drawn in a different order than it runs.
+- **CLI: `--untrusted`** (or `NAVY_UNTRUSTED=1`) runs a project you did not write
+  — a pull request from a fork — as Restricted Mode does, and reading web pages
+  is off unless `--allow-fetch` is given.
+
+### Changed
+
+- **Provider, endpoint and approval settings can no longer be set per
+  workspace** (see Security). A value in a workspace's settings is ignored;
+  set it in your user settings.
+
+### Added
+
+- **`delegate_task` — a sub-agent that does work.** The model can hand a
+  self-contained task ("write tests for parser.js and make them pass") to a
+  sub-agent that edits files and runs commands through the same approval
+  cards, trust checks and containment, and reports back with the exact files
+  it changed and commands it ran. Its edits join the turn's Undo group. It
+  cannot ask you questions, change the plan, or delegate again.
+- **`/goal` runs in the background, in its own tab, and survives a restart.**
+  A goal used to take over the chat you typed it in for as long as it ran -
+  sometimes hours. It now works in a chat tab of its own, and you stay in
+  yours, free to keep talking to Navy. The goal bar in your chat follows it,
+  with **Open** to go to its tab; `/goal`, `/goal resume` and `/goal clear`
+  work from any tab. When it needs an approval or an answer while you are
+  elsewhere, VS Code tells you, and the card is there when you open its tab.
+  You are told when it is met or pauses. A goal that was being worked on when
+  the window closed is offered back when the project opens again -
+  `navy.goalResumeOnStartup`: `ask` (default), `auto` or `never`.
+- **Messages sent while Navy is working reach it straight away.** A plain
+  message you send mid-turn is delivered at the turn's next step, as a message
+  from you, instead of waiting for the whole turn to finish; it is saved with
+  that turn. A message with files or images, or a slash command, still runs as
+  its own turn.
+
+- **Specialist models — a main model that consults others (multimodal router).**
+  Your main model (`navy.model`) still drives every turn, but you can now set up
+  **specialist** models — one per task kind — each on whatever provider you have
+  an API key for. When the main model hits something another model is better at,
+  it hands just that sub-task to the matching specialist and continues with the
+  answer. The headline case: a main model that cannot see images (gpt-oss, say)
+  is sent a picture — instead of a dead end, Navy automatically has your vision
+  model look at it and gives the main model the description to work from, so it
+  answers the question instead of asking you to describe the image. The main
+  model can also reach for a specialist itself with `consult_specialist("vision",
+  "<what it needs, and why>")`. Specialists run as isolated, read-only calls on
+  their own provider+model (reusing the escalation plumbing), and the chat shows
+  which model took the sub-task. Set it up in **Settings → Specialists** — a
+  category (preset like vision/audio/web/terminal/reverse/security, or your own
+  word), a provider, and one of that provider's models, fetched live. Routing is
+  deterministic: the category decides the model, with no extra classifier call.
+  Off until you add at least one. The routing happens before the first call
+  (some providers, Ollama Cloud's gpt-oss among them, accept an image and
+  silently ignore it, so waiting for an error never fires), and a specialist
+  that cannot actually see — one that refuses the image, or answers "I can't
+  view it" — is reported to you with the model's name and what to change, never
+  passed to the main model as if it were a description. On Ollama, specialists
+  run on the same server their model list came from — Ollama Cloud when that is
+  the configured mode.
+- **Three more providers: DeepInfra, OpenCode Zen and OpenCode Go.** All three
+  were verified live before being added and ride the shared OpenAI-compatible
+  path. DeepInfra lists everything it hosts, so Navy offers only the models
+  tagged as chat (92 of 178 when checked) rather than its image, speech and
+  embedding ones. OpenCode is two providers because it is two endpoints: Zen is
+  pay-as-you-go, Go is the subscription. Go refuses any request without a
+  session id, so Navy sends the chat's own id and names itself as the client;
+  Zen's free-tier models answer the OpenCode client only and are left out of
+  the list. Keys for headless runs: `DEEPINFRA_API_KEY`, `OPENCODE_API_KEY`.
+- **Context size and price from the provider's own list** for those three. A
+  gateway resells other makers' models at its own rates, so the built-in table
+  would price `anthropic/claude-opus-4-8` on DeepInfra at Anthropic's rate.
+  `navy.modelPricing` still wins over both.
+- **`/goal`: steering, reopening, and a guard on `--check`.** `/goal resume
+  <note>` adds to a goal - heard by the running model at its next step, no Stop
+  needed. **Reopen** (or `/goal reopen <what is wrong>`) takes back a goal the
+  verifier wrongly called met. A passing `--check` that came with file changes is
+  reviewed once for having been made to pass - a test skipped or loosened, the
+  check script edited - and sent back if so. The verifier also reads the end of
+  what the latest commands printed, not only their exit codes.
+- **A model that takes no temperature is asked again without one**, on any
+  OpenAI-compatible provider, and not sent one again that session. OpenCode
+  marks 29 of its models that way.
+
+### Fixed
+
+- **`/goal`, from a review of its loop.**
+  - A bare verdict was read as *met* from any reply that opened with the word -
+    "Met? No, nothing ran." ended the goal. It now has to stand as the verdict.
+  - `--budget` inside a quoted `--check` (`--check "npm test -- --budget 5"`)
+    was taken as the goal's token budget and cut out of the command.
+    `--check ""` started a goal with no check; it is refused now.
+  - A goal turn queued behind another turn ran even after its goal was cleared
+    or replaced - as a plain turn, or enforcing the new goal with the old
+    brief. It is dropped now, and the next queued prompt goes instead.
+  - Starting a new goal while one was running left the old goal's turn going,
+    spending tokens on work nobody asked for. It is stopped.
+  - The automatic resume after a provider failure ran in whichever tab was on
+    screen, so switching tabs during the wait dropped it silently and left the
+    bar on Working. It runs in the goal's own chat, and closing that tab cancels it.
+  - Three automatic retries bounded the whole goal, not three failures in a
+    row: a long goal on a provider that hiccups now and then paused for good.
+    A turn that got real work done before the failure starts them over.
+  - Declining the `--check` command led to "run it" again and again. The model
+    is told you declined it; twice, and the goal pauses.
+  - A model that kept finishing without doing anything was sent round until a
+    checkpoint asked. Four tries in a row, and the goal pauses with a reason.
+  - Rewinding the chat left the goal as it was - Met, with a ledger of work the
+    files no longer hold. A goal set after the rewind point is cleared; one
+    rewound into is paused.
+- **An escalation model on Ollama runs on Ollama Cloud when that is the
+  configured mode.** A call to a different model was always sent to the local
+  Ollama server, where a cloud model goes by another name, so it failed with
+  404 "model not found".
+
 ## [0.4.0] - 2026-10-17
 
 Navy writes plans that name real files and says when its work is unverified,

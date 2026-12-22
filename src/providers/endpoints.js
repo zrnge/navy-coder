@@ -48,6 +48,19 @@ function openAiCompatBase(provider, apiBase, host) {
     qwen:       'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
     minimax:    'https://api.minimax.io/v1',
     mimo:       'https://api.xiaomimimo.com/v1',
+    // DeepInfra's OpenAI-compatible surface is under /v1/openai, not /v1 (that
+    // one is its native inference API). Verified live: /v1/openai/models and
+    // /v1/openai/chat/completions both answer a bad key with an OpenAI-shaped 401.
+    deepinfra:  'https://api.deepinfra.com/v1/openai',
+    // OpenCode's console serves two products from two bases, and a key is only
+    // good for what its account has: Zen is pay-as-you-go, Go the subscription.
+    // Each model is listed with a native API (responses, messages,
+    // generate-content), but the console translates, so every text model also
+    // answers on chat/completions - the one Navy speaks. Verified live: both
+    // bases serve /models and /chat/completions. (The older opencode.ai/zen/v1
+    // and /zen/go/v1 bases still answer too.)
+    opencode:   'https://opencode.ai/inference/openai/v1',
+    'opencode-go': 'https://opencode.ai/inference/go/openai/v1',
     custom:     host,
   };
   if (!(provider in DEFAULTS)) return null;
@@ -86,10 +99,31 @@ const PROVIDER_NAMES = {
   ollama: 'Ollama', lmstudio: 'LM Studio', anthropic: 'Anthropic', openai: 'OpenAI',
   deepseek: 'DeepSeek', gemini: 'Gemini', xai: 'xAI', zai: 'z.ai', groq: 'Groq',
   openrouter: 'OpenRouter', moonshot: 'Moonshot (Kimi)', qwen: 'Qwen',
-  minimax: 'MiniMax', mimo: 'Xiaomi MiMo', custom: 'Custom endpoint',
+  minimax: 'MiniMax', mimo: 'Xiaomi MiMo', deepinfra: 'DeepInfra',
+  opencode: 'OpenCode Zen', 'opencode-go': 'OpenCode Go', custom: 'Custom endpoint',
 };
 function providerDisplayName(id) {
   return PROVIDER_NAMES[id] || id;
 }
 
-module.exports = { openAiCompatBase, providerDisplayName, ollamaHost, ollamaAuthHeaders, OLLAMA_CLOUD_HOST, ANTHROPIC_BASE, GEMINI_NATIVE_BASE };
+// Headers a provider wants on every request, beyond the key.
+//
+// OpenCode asks a client to name itself (not a generic HTTP-library agent) and
+// to send one stable id per conversation in x-opencode-session, which it uses
+// for routing and prompt caching. Go enforces it: a chat request without the
+// header is refused with 400 MissingSessionID before the key is even read -
+// verified live. `session` is the chat's own generated id (random hex, it
+// names nothing and nobody); a caller with no conversation (inline
+// completions, the model list) gets one id for the life of the window.
+const { version: NAVY_VERSION } = require('../../package.json');
+const WINDOW_SESSION = 'navy-' + Math.random().toString(16).slice(2, 14);
+function providerRequestHeaders(provider, session) {
+  if (provider !== 'opencode' && provider !== 'opencode-go') return {};
+  const id = String(session || '').replace(/[^\w.-]/g, '').slice(0, 64);
+  return {
+    'User-Agent': 'navy-coder/' + NAVY_VERSION,
+    'x-opencode-session': id ? 'navy-' + id : WINDOW_SESSION,
+  };
+}
+
+module.exports = { providerRequestHeaders, openAiCompatBase, providerDisplayName, ollamaHost, ollamaAuthHeaders, OLLAMA_CLOUD_HOST, ANTHROPIC_BASE, GEMINI_NATIVE_BASE };

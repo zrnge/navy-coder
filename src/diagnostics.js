@@ -90,7 +90,7 @@ class DiagnosticsMethods {
     // hosted provider is the single most common cause of a broken install.
     const keyState = this._diagnosticsKeyState === undefined ? 'not checked' : (this._diagnosticsKeyState ? 'present' : 'MISSING');
     const isLocal = LOCAL_PROVIDERS.has(provider);
-    const priced = estimateCost(provider, c.get('model', ''), 1e6, 1e6, c.get('modelPricing', {}));
+    const priced = estimateCost(provider, c.get('model', ''), 1e6, 1e6, c.get('modelPricing', {}), this._livePrice?.(provider, c.get('model', '')));
 
     const rows = [
       ['Navy', this._diagnosticsVersion || '(unknown)'],

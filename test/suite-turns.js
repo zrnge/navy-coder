@@ -104,35 +104,6 @@ async function turnHistorySuite() {
     check('...and the turn itself still runs with the brief',
       JSON.stringify(pcap[0]?.messages || []).includes('PLAYTHROUGH MODE'));
 
-    // A long run is told to wrap up while it still has room to reply.
-    provider.messages = [];
-    ctrl.config.maxToolIterations = 20;
-    ctrl.config.approvalMode = 'auto-approve';
-    const lcap = [];
-    global.fetch = queueOllamaFetch(Array.from({ length: 20 }, (_, i) => ({
-      toolCalls: [{ name: 'search_files', args: { query: 'needle' + i } }],
-    })), lcap);
-    await provider.askNavy('look around', false, null, [], []);
-    const warned = lcap.map((req, i) => JSON.stringify(req.messages || []).includes('This turn will be cut off in 6 more steps') ? i : -1).filter(i => i >= 0);
-    check('a turn nearing the step cap is told to stop and write its reply',
-      warned.length > 0 && warned[0] === 14, JSON.stringify(warned));
-    const capped = provider.messages[provider.messages.length - 1] || {};
-    check('a turn that runs out of steps anyway is saved saying so',
-      capped.role === 'assistant' && capped.meta?.ended === 'cap' && capped.meta?.steps === 20, JSON.stringify(capped.meta || {}).slice(0, 200));
-    check('...and the panel is offered the Continue button as before',
-      posted.some(m => m.type === 'capReached'));
-
-    // Continuing it gets the brief back only when the turn was seeded; here it
-    // was not, so the continue carries what was typed.
-    const ccap = [];
-    global.fetch = queueOllamaFetch([{ text: 'Done.' }], ccap);
-    await provider.askNavy('Continue the task — you were cut off at the step limit.', false, null, [], [], '', { continues: true });
-    const cmsgs = ccap[0]?.messages || [];
-    check('continuing sees the unfinished turn and why it stopped',
-      cmsgs.some(m => m.role === 'assistant' && /ran out of steps after 20 tool calls/.test(m.content)),
-      JSON.stringify(cmsgs.map(m => [m.role, String(m.content).slice(0, 50)])));
-    delete ctrl.config.maxToolIterations;   // back to the default, not to "undefined steps"
-
     // A stopped turn with no reply is saved as stopped.
     provider.messages = [];
     const one = queueOllamaFetch([{ toolCalls: [{ name: 'search_files', args: { query: 'x' } }] }]);
@@ -279,43 +250,6 @@ async function turnReviewSuite() {
     const seededMsg = posted.find(m => m.type === 'seededPrompt');
     check('an accepted one draws the message the chat saves, with its queue id',
       seededMsg && seededMsg.text === '/playthrough' && seededMsg.queueId === 'q42', JSON.stringify(seededMsg));
-
-    // #1 through a real turn: every step narrates beside its tool call, and it
-    // still runs out of steps.
-    provider.messages = [];
-    ctrl.config.maxToolIterations = 20;
-    let n = 0;
-    global.fetch = async () => {
-      n++;
-      const evt = { message: { role: 'assistant', content: 'Looking at part ' + n + '.', tool_calls: [{ function: { name: 'search_files', arguments: JSON.stringify({ query: 'q' + n }) } }] }, done: true, prompt_eval_count: 5, eval_count: 5 };
-      return { ok: true, status: 200, body: makeOneShotBody(evt), text: async () => '' };
-    };
-    await provider.askNavy('look around', false, null, [], []);
-    const narratedTurn = provider.messages[provider.messages.length - 1] || {};
-    check('a turn that narrated right up to the step cap is saved as unfinished',
-      narratedTurn.meta?.ended === 'cap' && narratedTurn.meta?.steps === 20 && String(narratedTurn.text || '').trim().length > 0,
-      JSON.stringify({ meta: narratedTurn.meta && { ended: narratedTurn.meta.ended, steps: narratedTurn.meta.steps }, text: String(narratedTurn.text || '').slice(0, 40) }));
-    const forPanel = provider._messagesForPanel().pop();
-    check('...and the reopened chat is told so, in the shared wording',
-      forPanel.endedNote === 'This turn ran out of steps after 20 tool calls before it finished.', String(forPanel.endedNote));
-
-    // #4: the warning still arrives when the step it was due on left early.
-    provider.messages = [];
-    provider._session.plan = null;
-    const pcap = [];
-    const script = [{ toolCalls: [{ name: 'update_plan', args: { steps: [{ step: 'look', status: 'in_progress' }, { step: 'fix', status: 'pending' }] } }] }];
-    for (let i = 1; i <= 12; i++) script.push({ toolCalls: [{ name: 'search_files', args: { query: 'p' + i } }] });
-    script.push({ text: 'I have looked around enough.' });   // step 14 of 20: quits mid-plan - nudged, and `continue`s
-    for (let i = 14; i < 20; i++) script.push({ toolCalls: [{ name: 'search_files', args: { query: 'r' + i } }] });
-    global.fetch = queueOllamaFetch(script, pcap);
-    await provider.askNavy('look around and fix', false, null, [], []);
-    const warnedAt = pcap.map((req, i) => JSON.stringify(req.messages || []).includes('This turn will be cut off in') ? i : -1).filter(i => i >= 0);
-    check('the wrap-up warning is not lost when the step it was due on left early',
-      warnedAt.length > 0 && warnedAt[0] > 13, JSON.stringify(warnedAt));
-    const firstWarned = warnedAt.length ? JSON.stringify(pcap[warnedAt[warnedAt.length - 1]].messages) : '';
-    check('...and it is sent once, not on every remaining step',
-      (firstWarned.match(/This turn will be cut off in/g) || []).length === 1, String((firstWarned.match(/This turn will be cut off in/g) || []).length));
-    delete ctrl.config.maxToolIterations;
 
     // #5: the watchdog's abort is a timeout, not a Stop.
     provider.messages = [];

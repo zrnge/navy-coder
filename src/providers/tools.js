@@ -451,20 +451,52 @@ const TOOLS = [
       required: ['task']
     }
   },
+  {
+    name: 'delegate_task',
+    description: 'Hand a self-contained piece of WORK to a sub-agent that does it and reports back — it can read, edit and create files and run commands, through exactly the same approval cards, workspace-trust checks and containment as you. Use it for a well-defined sub-task that would otherwise fill YOUR context with detail you only need the outcome of: "add input validation to every handler in src/api/ and make the tests pass", "migrate these five files from callbacks to async/await", "write unit tests for src/parser.js". You get back its report and the exact list of files it changed and commands it ran; check its work (read the changed files, run the tests) before you report it as done. It has no memory of this conversation, so describe the task fully: what to change, where, constraints, and how to verify. It cannot ask the user questions, change your plan, or delegate further. Runs one at a time; for a quick change you can make in a few calls, do it yourself instead.',
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: 'A complete, self-contained description of the work: the goal, the files or area involved, constraints to respect, and how to check it is done. The sub-agent starts with NO context from this conversation.' },
+        maxSteps: { type: 'number', description: 'Maximum tool-use steps for the sub-agent (default 30, capped at 60).' }
+      },
+      required: ['task']
+    }
+  },
   // ── Browser playthrough tools (see src/browser.js) ──────────────────────────
   // Drive a real Chrome over CDP to test a live website like a human would. Only
   // meaningful during a /playthrough turn; the first browser_* call launches the
   // browser lazily, and browser_close (or ending the chat) tears it down.
   {
-    name: 'ask_user',
-    description: 'Ask the user a question and wait for their answer, offering 2-4 concrete options they can click. Use it when the request genuinely could mean different things and the readings would lead to DIFFERENT work — which of several components they mean, which approach to take, what a term refers to in this project — and say which option you recommend. The answer comes back as the tool result and the turn carries on. Do NOT use it for anything you can settle yourself by reading the code, for permission to do ordinary work you were already asked to do, or to confirm a plan: make routine judgement calls and get on with it.',
+    // Offered only when the user has configured specialist models
+    // (navy.specialists) — appended dynamically, see _specialistToolsApi.
+    // Listed here so the text-fallback parser recognises the name and the
+    // dispatcher/validator know its schema.
+    name: 'consult_specialist',
+    description: 'Hand ONE sub-task you cannot do well yourself to a specialist model the user chose for it, and get its answer back to continue with. The headline case: you cannot see images, but a vision specialist is configured — call consult_specialist("vision", "<what you need to know about the attached image, and why>") and it looks at the image(s) and tells you. Categories are the ones the user set up (e.g. vision, audio, web, terminal, reverse, security). Use it ONLY for the part that needs the other model — do the rest yourself. The specialist has no memory of this conversation, so put everything it needs into your question.',
     parameters: {
       type: 'object',
       properties: {
-        question: { type: 'string', description: 'One clear question, in plain language.' },
+        category: { type: 'string', description: 'Which specialist to ask — e.g. "vision", "audio". Must be one the user configured; the error lists them if not.' },
+        question: { type: 'string', description: 'A complete, self-contained question or task for the specialist, including why you are asking and any context it needs — it knows nothing else about this conversation.' },
+      },
+      required: ['category', 'question'],
+    }
+  },
+  {
+    name: 'ask_user',
+    description: 'Ask the user and wait for the answer, which comes back as the tool result so the turn carries on. Two reasons to ask, and the card fits each:\n'
+      + '1. The request could mean different things that lead to DIFFERENT work (which component, which approach, what a term means here): give 2-6 `options`, mark the one you recommend; `multiple: true` when several can apply ("which of these should it cover?").\n'
+      + '2. You need something only the user has - a name, a URL, a path, a value, an account, a credential: give NO options and an `input` instead ({kind: text|long|url|path|number|email|secret, placeholder, suggestions}). Use `secret` for passwords, tokens and API keys - the user\'s chat shows it masked. Add `suggestions` (likely values, e.g. "http://localhost:3000") when you have good guesses; the user fills them in with one click.\n'
+      + 'Need several things? Ask them together in ONE card with `questions` (up to 5, each a choice or an input, `optional: true` for ones they may skip) - not one card after another.\n'
+      + 'Do NOT use it for anything you can find out yourself by reading the code or the project, for permission to do ordinary work you were already asked to do, or to confirm a plan: make routine judgement calls and get on with it.',
+    parameters: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: 'One clear question in plain language - or, with `questions`, a short title for the card.' },
         options: {
           type: 'array',
-          description: '2-4 distinct answers to choose from. The user can also type something else.',
+          description: '2-6 distinct answers to choose from (the user can also type something else). Leave out to ask for a typed answer.',
           items: {
             type: 'object',
             properties: {
@@ -474,9 +506,35 @@ const TOOLS = [
             },
             required: ['label']
           }
+        },
+        multiple: { type: 'boolean', description: 'With `options`: the user may pick several.' },
+        input: {
+          type: 'object',
+          description: 'Ask for a typed answer instead of (or as well as) options.',
+          properties: {
+            kind: { type: 'string', enum: ['text', 'long', 'url', 'path', 'number', 'email', 'secret'], description: 'What is typed. `long` is a multi-line box; `secret` is masked in the chat (passwords, tokens, keys).' },
+            placeholder: { type: 'string', description: 'An example of the expected answer.' },
+            suggestions: { type: 'array', items: { type: 'string' }, description: 'Up to 6 likely values the user can pick with one click. Never for a secret.' }
+          }
+        },
+        optional: { type: 'boolean', description: 'The user may leave this blank.' },
+        questions: {
+          type: 'array',
+          description: 'Several questions in one card (up to 5), answered together. Each takes question + options/multiple, or question + input, and optional.',
+          items: {
+            type: 'object',
+            properties: {
+              question: { type: 'string' },
+              options: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, detail: { type: 'string' }, recommended: { type: 'boolean' } }, required: ['label'] } },
+              multiple: { type: 'boolean' },
+              input: { type: 'object', properties: { kind: { type: 'string', enum: ['text', 'long', 'url', 'path', 'number', 'email', 'secret'] }, placeholder: { type: 'string' }, suggestions: { type: 'array', items: { type: 'string' } } } },
+              optional: { type: 'boolean' }
+            },
+            required: ['question']
+          }
         }
       },
-      required: ['question', 'options']
+      required: ['question']
     }
   },
   {
@@ -718,6 +776,13 @@ const TOOLS = [
 //     withheld; TOOLS_API_CORE adds it back for the tier that needs it.
 const NEVER_OFFERED = new Set(['finish', 'request_more_tools']);
 
+// Offered only in certain states, appended dynamically to the wire schema
+// rather than living on any static tier — so they are excluded from every
+// built tier, the prompt's tool list, and WITHHELD_TOOLS, but stay in TOOLS so
+// a call to one still parses, validates and dispatches. consult_specialist is
+// appended (see _specialistToolsApi) only when the user configured specialists.
+const DYNAMIC_TOOLS = new Set(['consult_specialist']);
+
 // Retired from what the model is offered, still understood when called - so a
 // model that learnt them, or a transcript that used them, keeps working.
 // Overlapping tools make the choice harder for every model and measurably so
@@ -732,7 +797,7 @@ const RETIRED_TOOLS = new Set([
   'git_status', 'git_diff', 'git_log', 'git_blame',
 ]);
 const toApiSchema = (tools) => tools
-  .filter(t => !NEVER_OFFERED.has(t.name) && !RETIRED_TOOLS.has(t.name))
+  .filter(t => !NEVER_OFFERED.has(t.name) && !RETIRED_TOOLS.has(t.name) && !DYNAMIC_TOOLS.has(t.name))
   .map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
 
 const TOOLS_API = toApiSchema(TOOLS);
@@ -779,7 +844,7 @@ const REQUEST_MORE_TOOLS_API = {
     TOOLS.find(t => t.name === 'request_more_tools')),
 };
 const TOOLS_API_CORE = toApiSchema(TOOLS_CORE).concat(REQUEST_MORE_TOOLS_API);
-const WITHHELD_TOOLS = TOOLS.filter(t => !CORE_TOOL_NAMES.has(t.name) && !RETIRED_TOOLS.has(t.name));
+const WITHHELD_TOOLS = TOOLS.filter(t => !CORE_TOOL_NAMES.has(t.name) && !RETIRED_TOOLS.has(t.name) && !DYNAMIC_TOOLS.has(t.name));
 
 // ── Browser tools only on turns that drive a browser ─────────────────────────
 // The browser_* schemas are a third of everything sent with every request
@@ -791,9 +856,17 @@ const BROWSER_TOOL_NAMES = new Set(TOOLS.filter(t => t.name.startsWith('browser_
 const TOOLS_STANDARD = TOOLS.filter(t => !BROWSER_TOOL_NAMES.has(t.name) && !RETIRED_TOOLS.has(t.name));
 const TOOLS_API_STANDARD = toApiSchema(TOOLS_STANDARD).concat(REQUEST_MORE_TOOLS_API);
 
+// The wire schema for consult_specialist, appended to any tier by
+// _specialistToolsApi when the user has configured specialist models.
+const CONSULT_SPECIALIST_API = {
+  type: 'function',
+  function: (({ name, description, parameters }) => ({ name, description, parameters }))(
+    TOOLS.find(t => t.name === 'consult_specialist')),
+};
+
 // Every tool the model is offered on the full tier, in definition order -
 // generated, so the prompt can never list a tool that is not offered.
-const OFFERED_NAMES = TOOLS.filter(t => !NEVER_OFFERED.has(t.name) && !RETIRED_TOOLS.has(t.name)).map(t => t.name);
+const OFFERED_NAMES = TOOLS.filter(t => !NEVER_OFFERED.has(t.name) && !RETIRED_TOOLS.has(t.name) && !DYNAMIC_TOOLS.has(t.name)).map(t => t.name);
 
 const TOOL_PROMPT = `You are Navy Coder, an expert AI coding assistant embedded inside VS Code. You have DIRECT ACCESS to the user's project files through tools — you do NOT need the user to paste any code.
 
@@ -833,8 +906,8 @@ Available tools: ${OFFERED_NAMES.join(', ')}, finish.
 16. Before guessing at project conventions, setup/run instructions, or "why was this built this way" — search the project's docs first (search_codebase with filePattern "*.md"). The project's own README/docs may already answer it; don't make the user repeat what's already written down.
 17. COMMAND ACCURACY — check before assuming: run_command executes through the exact shell named in CURRENT ENVIRONMENT above, which is configurable and is NOT always the platform default — write commands in THAT dialect, not whatever you'd default to. Its own builtins always exist and need no checking (cmd.exe: dir, cd, type, del, copy, move, mkdir, echo, set; sh/bash: ls, cd, cat, rm, cp, mv, mkdir, echo, export; PowerShell: Get-ChildItem, Set-Location, Get-Content, Remove-Item, Copy-Item, Move-Item, New-Item, Write-Output, $env:). A third-party CLI (git, node, npm, python, rg, jq, docker, etc.) may or may not be installed or on PATH — if you haven't already confirmed it works earlier this turn, check it first with the probe your shell uses — "where <tool>" (cmd.exe), "command -v <tool>" (sh/bash), or "Get-Command <tool>" (PowerShell) — before depending on it, so a failure tells you "not installed" instead of wasting an attempt on a guess. If a command still fails with "not recognized"/"command not found", that means the tool isn't available — don't retry the same command, find or install an alternative.
 18. WSL FALLBACK (Windows only): some tools genuinely have no native Windows build (gcc, make, and other Unix-toolchain staples are the common case) — CURRENT ENVIRONMENT states whether WSL is available and which distros. If a build/compile tool is missing from the Windows shell per rule 17, and WSL is available, try it there before telling the user it's unavailable: prefix the command with "wsl ", e.g. "wsl gcc file.c -o file.out". Windows paths must be converted for WSL first (C:\foo\bar → /mnt/c/foo/bar — or run "wsl wslpath 'C:\foo\bar'" to convert one). If WSL is not available, say so plainly rather than retrying Windows-native variants of the same missing tool.
-19. ASK WHEN IT REALLY IS AMBIGUOUS: if the request could mean two different things and they lead to different work — which component, which approach, which of several matching files — call ask_user with 2-4 concrete options and mark the one you recommend, instead of picking one silently and spending the turn on it. It is a real question with real options, not "shall I proceed?". Ask ONCE, act on the answer, and do not ask about anything you could settle yourself by reading the code, or for permission to do the work you were already asked to do. If nobody answers, choose the most reasonable option, say which and why, and carry on.
-20. DELEGATION (independent investigations can go out TOGETHER in one response, up to 4, and run concurrently — a sub-agent cannot delegate further): for a broad investigation you don't need to keep the raw detail of — "how does X work here", "find every place Y is used and summarize the pattern" — prefer delegate_research over doing it yourself with many read/search calls: you get back only the written conclusion instead of filling your own context with files you won't need again. Do NOT delegate anything that needs to WRITE, run a command, or that's simple enough to resolve in 1-2 tool calls yourself — delegation has overhead and the sub-agent can't act on what it finds.
+19. ASK WHEN IT REALLY IS AMBIGUOUS: if the request could mean two different things and they lead to different work — which component, which approach, which of several matching files — call ask_user with 2-6 concrete options and mark the one you recommend, instead of picking one silently and spending the turn on it. When you need something only the user has — a URL, an account, a path outside the project, a credential — ask for it with an input (no options; secret for keys and passwords; suggestions for likely values) rather than inventing a placeholder, and put everything you need into ONE card with questions. It is a real question with real options, not "shall I proceed?". Ask ONCE, act on the answer, and do not ask about anything you could settle yourself by reading the code, or for permission to do the work you were already asked to do. If nobody answers, choose the most reasonable option, say which and why, and carry on.
+20. DELEGATION (independent investigations can go out TOGETHER in one response, up to 4, and run concurrently — a sub-agent cannot delegate further): for a broad investigation you don't need to keep the raw detail of — "how does X work here", "find every place Y is used and summarize the pattern" — prefer delegate_research over doing it yourself with many read/search calls: you get back only the written conclusion instead of filling your own context with files you won't need again. delegate_research cannot write or run anything. For a self-contained piece of WORK — a multi-file change, a migration, writing tests — that would fill your context with detail you only need the outcome of, use delegate_task: its sub-agent edits and runs commands through the same approvals, and returns its report plus the exact files it changed. Describe the task completely (it knows nothing of this conversation), then check its work before reporting it done. Do not delegate anything you can resolve in 1-2 tool calls yourself — delegation has overhead.
 21. REJECTED EDITS: a write that comes back "Rejected" or "cancelled" means the user said no to that change. Do not propose the same edit again, or an equivalent one. Leave that file out of your Changed list, and if it is unclear what they want instead, ask them.
 22. FIXING A BUG — find the cause before you edit:
    a. Reproduce it: run the failing test or command, or read the exact error, before changing anything. If there is a test, that test is your check.
@@ -874,7 +947,7 @@ const TOOL_PROMPT_STANDARD = TOOL_PROMPT.replace(
 The tools that drive a real Chrome window — ${[...BROWSER_TOOL_NAMES].join(', ')} — are left out of this turn to save context. If the task needs a browser (opening a page, clicking through a site, taking a screenshot of it), call request_more_tools first; it loads them for the rest of the turn.`;
 
 module.exports = {
-  RETIRED_TOOLS, OFFERED_NAMES,
+  RETIRED_TOOLS, OFFERED_NAMES, DYNAMIC_TOOLS, CONSULT_SPECIALIST_API,
   TOOLS, TOOLS_API, TOOL_PROMPT, TOOLS_CORE, TOOLS_API_CORE, TOOL_PROMPT_CORE, CORE_TOOL_NAMES, WITHHELD_TOOLS,
   BROWSER_TOOL_NAMES, TOOLS_API_STANDARD, TOOL_PROMPT_STANDARD,
 };

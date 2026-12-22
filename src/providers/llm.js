@@ -1,5 +1,5 @@
 const { TOOLS_API, TOOLS } = require('./tools.js');
-const { openAiCompatBase, ollamaHost, ollamaAuthHeaders, ANTHROPIC_BASE, GEMINI_NATIVE_BASE } = require('./endpoints.js');
+const { openAiCompatBase, providerRequestHeaders, ollamaHost, ollamaAuthHeaders, ANTHROPIC_BASE, GEMINI_NATIVE_BASE } = require('./endpoints.js');
 // Navy's five thinking levels and what each provider is sent for them.
 const thinking = require('../thinking.js');
 const { ReasoningLoopGuard, ReasoningLoopError } = require('../reasoning-loop.js');
@@ -73,7 +73,12 @@ async function fetchWithRetry(url, init) {
   // still reaches the call through the chain, and a call stopped for looping
   // comes back as a ReasoningLoopError the turn can handle - not as the
   // AbortError that means the person pressed Stop.
-  async function streamAssistant(provider, host, model, messages, temperature, signal = null, onChunk = null, override = null, toolsApiOverride = null) {
+  // `callOpts`, for a call Navy makes on its own behalf (the /goal verifier, an
+  // auto-compaction summary): { quiet } keeps its reasoning out of the chat's
+  // Thinking block, which belongs to the turn, and { thinkingLevel } runs it
+  // at that level instead of the one the user chose for the turn. Kept with
+  // the call's guard entry, so every provider path reads it by signal.
+  async function streamAssistant(provider, host, model, messages, temperature, signal = null, onChunk = null, override = null, toolsApiOverride = null, callOpts = null) {
     const parent = signal || provider.abortController?.signal || null;
     const call = new AbortController();
     const onParentAbort = () => call.abort(parent.reason);
@@ -82,7 +87,7 @@ async function fetchWithRetry(url, init) {
       else parent.addEventListener('abort', onParentAbort, { once: true });
     }
     const guard = new ReasoningLoopGuard(() => call.abort());
-    callGuards.set(call.signal, { guard, model });
+    callGuards.set(call.signal, { guard, model, quiet: Boolean(callOpts?.quiet), thinkingLevel: callOpts?.thinkingLevel || '' });
     // Every content chunk is also progress for the turn watchdog, so a long
     // answer (like a long reasoning stream) is not aborted as a hang. Thinking
     // chunks poke it from emitThinking; this covers the visible output.
@@ -105,12 +110,19 @@ async function fetchWithRetry(url, init) {
     }
   }
 
+  // The thinking level a call runs at: its own (callOpts.thinkingLevel), else
+  // the one the user chose.
+  function levelFor(provider, signal) {
+    return (signal && callGuards.get(signal)?.thinkingLevel) || provider.thinkingLevel;
+  }
+
   // Reasoning streamed by any provider goes through here: to the panel, to
   // this call's loop guard, and to the provider's record of which models
   // really reason (see _turnTemperature in extension.js).
   function emitThinking(provider, signal, text) {
     if (!text) return;
-    provider.view?.webview.postMessage({ type: 'thinkingChunk', text });
+    const quiet = signal && callGuards.get(signal)?.quiet;
+    if (!quiet) provider.view?.webview.postMessage({ type: 'thinkingChunk', text });
     // Reasoning is progress too: keep the turn watchdog from killing a long
     // but active thinking stream (see _noteStreamActivity).
     provider._noteStreamActivity?.();
@@ -130,8 +142,14 @@ async function fetchWithRetry(url, init) {
     const apiBase = override ? (override.apiBase || '') : config.get('apiBase', '');
 
     // Built-in tools plus any live MCP server tools (dynamic per request, so
-    // connecting/disconnecting a server needs no reload).
-    const toolsApi = (toolsApiOverride || TOOLS_API).concat(provider.mcp?.getToolsApi?.() || []);
+    // connecting/disconnecting a server needs no reload). An explicitly EMPTY
+    // override means no tools at all - a call that must answer in text, like
+    // the /goal verifier, which a tool list would only invite to act instead.
+    const noTools = Array.isArray(toolsApiOverride) && toolsApiOverride.length === 0;
+    const toolsApi = noTools ? [] : (toolsApiOverride || TOOLS_API)
+      .concat(provider.mcp?.getToolsApi?.() || [])
+      // consult_specialist, only when the user configured specialist models.
+      .concat(provider._specialistToolsApi?.() || []);
 
     if (aiProvider === 'anthropic') {
       return await streamAnthropic(provider, model, messages, temperature, apiKey, apiBase, signal, onChunk, toolsApi);
@@ -149,7 +167,10 @@ async function fetchWithRetry(url, init) {
 
     const compatBase = openAiCompatBase(aiProvider, apiBase, host);
     if (compatBase) {
-      return await streamOpenAI(provider, compatBase, model, messages, temperature, apiKey, signal, onChunk, toolsApi);
+      // What this provider wants beyond the key - OpenCode's client name and
+      // per-conversation session id, which Go refuses a request without.
+      const extraHeaders = providerRequestHeaders(aiProvider, provider._session?.id);
+      return await streamOpenAI(provider, compatBase, model, messages, temperature, apiKey, signal, onChunk, toolsApi, extraHeaders);
     }
 
     const options = { temperature };
@@ -177,13 +198,13 @@ async function fetchWithRetry(url, init) {
       messages: ollamaMessages,
       stream: true,
       options,
-      tools: toolsApi
+      ...(toolsApi.length ? { tools: toolsApi } : {}),
     };
     // Toggle native thinking for model families that support it. Only sent when the
     // name matches — Ollama 400s if `think` is passed to a non-thinking model.
     // gpt-oss takes a level and ignores true/false; the others take on or off.
     {
-      const asked = thinking.normalizeThinkingLevel(provider.thinkingLevel);
+      const asked = thinking.normalizeThinkingLevel(levelFor(provider, signal));
       const { think, used } = thinking.ollamaThink(model, asked, provider._ollamaThinking?.get(model));
       if (think !== undefined) {
         ollamaBody.think = think;
@@ -195,7 +216,12 @@ async function fetchWithRetry(url, init) {
     // token, so 'cloud' is a host swap plus auth — no separate code path. A
     // local server ignores the Authorization header, so it is sent whenever a
     // key exists rather than being branched on the mode.
-    const ollamaMode = override ? 'local' : config.get('ollamaMode', 'local');
+    // An override (a provider fallback) defaults to local, since a fallback
+    // entry names its own host. One that carries its own mode keeps it: a
+    // specialist on Ollama runs wherever its model list came from, and forcing
+    // local sent Cloud-mode users' specialists to localhost, where the model
+    // has a different name, and it failed with 404 "model not found".
+    const ollamaMode = override ? (override.ollamaMode || 'local') : config.get('ollamaMode', 'local');
     const ollamaBase = ollamaHost(ollamaMode, host);
     const response = await fetchWithRetry(ollamaBase + '/api/chat', {
       method: 'POST',
@@ -395,7 +421,7 @@ async function fetchWithRetry(url, init) {
     // (the API requires the default of 1 when thinking is enabled). Claude 3.x
     // generations don't support the thinking parameter — fall back to temperature.
     const supportsThinking = !/claude-3-(opus|sonnet|haiku|5)/.test(model);
-    const askedLevel = thinking.normalizeThinkingLevel(provider.thinkingLevel);
+    const askedLevel = thinking.normalizeThinkingLevel(levelFor(provider, signal));
     // Starts from the deepest level this model is already known to take; a
     // level it turns down is asked again one step lower, below.
     let thinkingLevel = thinking.effectiveLevel(provider, 'anthropic', model, askedLevel);
@@ -427,7 +453,7 @@ async function fetchWithRetry(url, init) {
         max_tokens: maxTokensFor(useAdaptive),
         stream: true,
         messages: withCaching ? cached.messages : uncachedMessages,
-        tools: withCaching ? cached.tools : anthropicTools,
+        ...(anthropicTools.length ? { tools: withCaching ? cached.tools : anthropicTools } : {}),
       };
       // A budget must stay under max_tokens, with room left for the answer.
       const budget = supportsThinking && LEGACY_BUDGET[thinkingLevel]
@@ -604,8 +630,8 @@ async function fetchWithRetry(url, init) {
     return { text, nativeToolCalls, tokenCounts, rawBlocks };
   }
 
-  async function streamOpenAI(provider, baseUrl, model, messages, temperature, apiKey, signal = null, onChunk = null, toolsApi = TOOLS_API) {
-    const headers = { 'Content-Type': 'application/json' };
+  async function streamOpenAI(provider, baseUrl, model, messages, temperature, apiKey, signal = null, onChunk = null, toolsApi = TOOLS_API, extraHeaders = null) {
+    const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
     if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
 
     const body = {
@@ -615,7 +641,8 @@ async function fetchWithRetry(url, init) {
       // OpenAI-compat APIs, some of which reject unknown message fields.
       messages: messages.map(({ _rawBlocks, _rawBlocksProvider, _cacheBreak, ...m }) => m),
       stream: true,
-      tools: toolsApi
+      // OpenAI rejects an empty list outright rather than reading it as "none".
+      ...(toolsApi.length ? { tools: toolsApi } : {}),
     };
     // Without this, OpenAI-compatible streams never include usage and the token
     // counter / context gauge stay at 0. Gemini's compat layer rejects the field.
@@ -625,9 +652,13 @@ async function fetchWithRetry(url, init) {
     // o-series and GPT-5 reasoning models reject `temperature` and take
     // `reasoning_effort` instead - up to xhigh, and max on some.
     const reasoning = thinking.isOpenAiReasoningModel(model);
-    const askedLevel = thinking.normalizeThinkingLevel(provider.thinkingLevel);
+    const askedLevel = thinking.normalizeThinkingLevel(levelFor(provider, signal));
     let effortLevel = thinking.effectiveLevel(provider, 'openai', model, askedLevel);
-    if (!reasoning) body.temperature = temperature;
+    // Some models take no temperature at all - OpenCode's list marks 29 of its
+    // models that way (Claude, Kimi K3) - and which ones is the provider's to
+    // say. One that refuses it is asked again without, and remembered.
+    const tempKey = baseUrl + '|' + model;
+    if (!reasoning && !provider._noTemperature?.has(tempKey)) body.temperature = temperature;
     const post = () => {
       if (reasoning) body.reasoning_effort = thinking.effortFor(effortLevel);
       return fetchWithRetry(baseUrl + '/chat/completions', {
@@ -641,9 +672,15 @@ async function fetchWithRetry(url, init) {
     let response = await post();
     if (!response.ok || !response.body) {
       let txt = await response.text();
+      if (response.status === 400 && 'temperature' in body && /temperature/i.test(txt)) {
+        delete body.temperature;
+        (provider._noTemperature || (provider._noTemperature = new Set())).add(tempKey);
+        response = await post();
+        txt = (response.ok && response.body) ? null : await response.text();
+      }
       // A level this model doesn't have - max on GPT-5.5, xhigh on an older
       // model - is asked again one step lower.
-      while (reasoning && response.status === 400 && /reasoning[._]?effort/i.test(txt) && thinking.stepDown(effortLevel)) {
+      while (txt !== null && reasoning && response.status === 400 && /reasoning[._]?effort/i.test(txt) && thinking.stepDown(effortLevel)) {
         effortLevel = thinking.stepDown(effortLevel);
         response = await post();
         txt = (response.ok && response.body) ? null : await response.text();
@@ -795,7 +832,7 @@ async function fetchWithRetry(url, init) {
       : undefined;
 
     // Gemini 3 takes a thinkingLevel whose deepest is "high"; 2.5 a token budget.
-    const askedLevel = thinking.normalizeThinkingLevel(provider.thinkingLevel);
+    const askedLevel = thinking.normalizeThinkingLevel(levelFor(provider, signal));
     const gThink = thinking.geminiThinking(model, askedLevel);
     thinking.noteThinkingLimit(provider, model, askedLevel, gThink.used);
     const body = {

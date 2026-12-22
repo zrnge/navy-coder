@@ -25,6 +25,7 @@
 //     `run_command`, through the same approval dialog and the same
 //     `_maybeWrapForSandbox`, because a separate path is a path around the gate.
 
+const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const vscode = require('vscode');
@@ -359,6 +360,13 @@ class SkillRegistry {
     const base = path.resolve(skill.dir);
     const target = path.resolve(base, rel);
     if (target !== base && !target.startsWith(base + path.sep)) return null;
+    // Through links too: a skill a repository ships can hold a symlink
+    // (notes.md -> ~/.ssh/id_rsa) that the lexical check above cannot see.
+    try {
+      const realBase = fs.realpathSync(base);
+      const realTarget = fs.realpathSync(target);
+      if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) return null;
+    } catch { /* missing: the read reports it */ }
     return target;
   }
 

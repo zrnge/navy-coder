@@ -55,6 +55,15 @@ function shownText(item) {
   return String(item.text || '');
 }
 
+// Messages the user sent into a turn while it was running (see
+// _takeDeliverableMessages in extension.js), as the next turns read them:
+// part of what that turn was asked.
+function addedText(item) {
+  const added = Array.isArray(item && item.added) ? item.added.filter(a => a && a.text) : [];
+  if (!added.length) return '';
+  return '\n\n[Sent while that turn was working:]\n' + added.map(a => '- ' + String(a.text)).join('\n');
+}
+
 // How a turn ended short of finishing, in the two voices it is told in: the
 // assistant's own (replayed to the model) and the chat's (shown to a person,
 // and written into an export). One table, so a new way of ending is one entry.
@@ -119,7 +128,7 @@ function historyForModel(messages, { continues = false } = {}) {
     if (item.role === 'user') {
       // A turn that was never saved leaves its request with nothing after it.
       if (out.length && out[out.length - 1].role === 'user') bridge();
-      out.push({ role: 'user', content: i === briefAt ? seededInstruction(item) : shownText(item) });
+      out.push({ role: 'user', content: (i === briefAt ? seededInstruction(item) : shownText(item)) + addedText(item) });
     } else if (item.role === 'assistant') {
       const text = String(item.text || '');
       const tail = ending(item) ? unfinishedReply(item, { afterText: true }) : '';

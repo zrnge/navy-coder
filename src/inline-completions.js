@@ -15,7 +15,7 @@
 //     between pauses. Ollama unloads after five idle minutes by default, and
 //     reloading one costs seconds on the first keystroke back.
 
-const { openAiCompatBase, ollamaAuthHeaders, ANTHROPIC_BASE } = require('./providers/endpoints.js');
+const { openAiCompatBase, providerRequestHeaders, ollamaAuthHeaders, ANTHROPIC_BASE } = require('./providers/endpoints.js');
 
 const COMPLETION_DEBOUNCE_MS = 200;
 const PREFIX_MAX_LINES = 80;
@@ -176,7 +176,7 @@ async function requestCompletion(opts) {
   }
 
   const base = openAiCompatBase(provider, apiBase, host) || host;
-  const res = await fetchImpl(base + '/chat/completions', json(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}, {
+  const res = await fetchImpl(base + '/chat/completions', json({ ...providerRequestHeaders(provider), ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) }, {
     model, max_tokens: maxTokens, temperature: 0.05,
     messages: [{ role: 'system', content: CHAT_SYSTEM }, { role: 'user', content: chatUserPrompt(ctx) }],
   }));

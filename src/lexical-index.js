@@ -271,6 +271,7 @@ function listProjectFiles(root, {
       let entries;
       try { entries = await fs.promises.readdir(path.join(root, dir), { withFileTypes: true }); } catch { continue; }
       for (const e of entries) {
+        if (e.isSymbolicLink()) continue;   // a link can point outside the project
         const rel = dir ? dir + '/' + e.name : e.name;
         if (e.isDirectory()) {
           if (!skipDirs.has(e.name) && !e.name.startsWith('.')) stack.push(rel);

@@ -21,7 +21,6 @@ function createVscodeMock() {
       host: 'http://localhost:11434',
       thinkingLevel: 'medium',
       editFormat: 'search-replace',
-      maxToolIterations: 50,
       maxContextChars: 12000,
       temperature: 0.2,
       // Off here: suites script exact sequences of model replies, and the

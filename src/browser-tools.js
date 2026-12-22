@@ -15,6 +15,8 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 const png = require('./png.js');
+const { workspaceIsTrusted } = require('./workspace.js');
+const { UNTRUSTED_REFUSAL } = require('./trust.js');
 
 // The layout check (browser.js layoutCheckScript) as text for the model, after
 // a screenshot. Says what was found, or that nothing was, and how much of the
@@ -51,6 +53,12 @@ class BrowserToolMethods {
     // A previous browser that is no longer running still owns a process handle
     // and a temp profile — drop it properly rather than overwriting the field.
     this._disposeBrowser();
+
+    // Starting a browser starts a program, so an untrusted folder is refused
+    // like run_command is. The approval card alone is not enough: it says
+    // "launch a browser", but the program that runs is whatever navy.chromePath
+    // names, and that must never be a path a repository chose.
+    if (!workspaceIsTrusted()) throw new Error(UNTRUSTED_REFUSAL('launch a browser'));
 
     // Launching a browser is EXECUTION, not a file change: it starts a real
     // process and hands the model the ability to navigate anywhere on http(s)
@@ -92,6 +100,11 @@ class BrowserToolMethods {
   async toolBrowserNavigate(url) {
     if (!url || typeof url !== 'string') return 'Error: browser_navigate needs a url.';
     if (!this._browserUrlOk(url)) return 'Error: only http(s) URLs are allowed (file://, chrome://, data: and other schemes are blocked for safety).';
+    // During a /goal, opening a site that is not this machine asks first, even
+    // with commands auto-approved - see _goalScopeGate in src/goal.js.
+    if (!(await this._goalScopeGate(`Open page: ${url}`, url))) {
+      return `Not opened: ${url} is outside this machine and was not approved for this goal. Work on the local project, or ask the user with ask_user whether this site is in scope.`;
+    }
     try {
       const b = await this._ensureBrowser();
       const info = await b.navigate(url);

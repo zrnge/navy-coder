@@ -227,6 +227,9 @@ function getWebviewHtml({ scriptUri, styleUri, cspSource, nonce, version }) {
               <option value="qwen">Qwen (DashScope)</option>
               <option value="minimax">MiniMax</option>
               <option value="mimo">Xiaomi MiMo</option>
+              <option value="deepinfra">DeepInfra</option>
+              <option value="opencode">OpenCode Zen</option>
+              <option value="opencode-go">OpenCode Go</option>
               <option value="custom">Custom Endpoint</option>
             </select>
           </div>
@@ -293,15 +296,9 @@ function getWebviewHtml({ scriptUri, styleUri, cspSource, nonce, version }) {
           <fieldset class="setting-section">
             <legend class="setting-legend">Behaviour</legend>
 
-          <div class="setting-row">
-            <div class="setting-group setting-half">
-              <label class="setting-label" for="settingTemperature">Temperature</label>
-              <input id="settingTemperature" type="number" class="setting-input" min="0" max="2" step="0.05" placeholder="0.2" />
-            </div>
-            <div class="setting-group setting-half">
-              <label class="setting-label" for="settingMaxIter">Max Tool Iterations</label>
-              <input id="settingMaxIter" type="number" class="setting-input" min="1" max="200" step="1" placeholder="50" />
-            </div>
+          <div class="setting-group">
+            <label class="setting-label" for="settingTemperature">Temperature</label>
+            <input id="settingTemperature" type="number" class="setting-input" min="0" max="2" step="0.05" placeholder="0.2" />
           </div>
 
           <div class="setting-group">
@@ -316,6 +313,14 @@ function getWebviewHtml({ scriptUri, styleUri, cspSource, nonce, version }) {
             <label class="setting-label" for="settingSystemPrompt">System Prompt</label>
             <textarea id="settingSystemPrompt" class="setting-textarea" rows="5" placeholder="You are a concise AI coding assistant..."></textarea>
           </div>
+          </fieldset>
+
+          <fieldset class="setting-section">
+            <legend class="setting-legend">Specialists <span class="setting-optional">(optional)</span></legend>
+            <p class="setting-hint">Your main model (above) drives every turn. When it hits something another model is better at — most clearly, it can't see an image but you've set a vision model — it hands just that sub-task to the matching specialist here and continues with the answer. Each rule is a task kind, a provider, and one of that provider's models.</p>
+            <datalist id="specialistCategories"></datalist>
+            <div id="specialistRows" class="specialist-rows"></div>
+            <button type="button" id="addSpecialistBtn" class="settings-link">+ Add specialist</button>
           </fieldset>
 
           <!-- This panel carries the eleven settings you change while working.
@@ -446,6 +451,10 @@ function getWebviewHtml({ scriptUri, styleUri, cspSource, nonce, version }) {
            record of when it started — but a dev server you launched twenty
            replies ago scrolls out of reach, and its Stop button with it. This
            mirrors the live ones only, and empties itself as they end. -->
+      <!-- The /goal this chat is working toward. Docked like the tasks: a goal
+           outlives any one turn, and whether it is met, being checked or
+           paused has to stay in view while the transcript scrolls. -->
+      <div id="goalBar" class="goal-bar" hidden aria-live="polite"></div>
       <div id="taskDock" class="task-dock" hidden aria-live="polite"></div>
       <div class="chat-nav">
         <button type="button" id="jumpLatest" class="jump-latest" hidden>
